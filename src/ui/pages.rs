@@ -2795,11 +2795,11 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                     app.toast(format!("Autostart failed: {e}"));
                 }
             });
+            divider(ui);
+            setting_row(ui, "Keep screen awake", Some("Prevent the display from sleeping while playing in Now Playing or fullscreen."), |ui| {
+                toggle(ui, &mut app.keep_awake, "Keep screen awake");
+            });
         }
-        divider(ui);
-        setting_row(ui, "Keep screen awake", Some("Prevent the display from sleeping while playing in Now Playing or fullscreen."), |ui| {
-            toggle(ui, &mut app.keep_awake, "Keep screen awake");
-        });
         divider(ui);
         setting_row(ui, "Collapse sidebar", Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
             toggle(ui, &mut app.sidebar_collapsed, "Collapse sidebar");

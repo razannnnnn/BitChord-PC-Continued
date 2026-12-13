@@ -82,7 +82,7 @@ pub fn autostart_enabled() -> bool {
 }
 
 /// Register or unregister per-user autostart on Windows (`HKCU\...\Run`).
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(windows), allow(dead_code, unused_variables))]
 pub fn set_autostart(on: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     return imp::set_autostart(on);

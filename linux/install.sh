@@ -24,7 +24,7 @@ if [ "$1" = "--uninstall" ]; then
     rm -f "$desktop" "$icon"
     [ -L "$bin/bitchord" ] && rm -f "$bin/bitchord"
     refresh
-    echo "bitchord is uninstalled. Settings are still in $data/ytm-rs, and sign-ins in your keyring."
+    echo "bitchord is uninstalled. Settings are still in $data/bitchord, and sign-ins in your keyring."
     exit 0
 fi
 
