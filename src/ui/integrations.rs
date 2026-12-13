@@ -140,7 +140,7 @@ impl App {
             None => now > 8.0,
             Some(t) => now - t > 6.0 * 3600.0 && !matches!(u.state(), State::Ready { .. }),
         };
-        let enabled = updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
+        let enabled = self.auto_update && updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
         if enabled && due {
             self.update_checked = Some(now);
             u.check();
@@ -178,7 +178,7 @@ impl App {
     /// "Close to tray": × hides the window behind a tray icon; the icon brings it
     /// back or quits. eframe keeps running `logic` while the window is hidden.
     pub(super) fn tray_window(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.close_to_tray && !self.exiting {
+        if ctx.input(|i| i.viewport().close_requested()) && self.close_to_tray && !crate::no_tray() && !self.exiting {
             let c = ctx.clone();
             match crate::tray::Tray::new(crate::appicon::get(self.app_icon), move || c.request_repaint()) {
                 Ok(t) => {

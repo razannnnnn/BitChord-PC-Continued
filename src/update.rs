@@ -252,14 +252,14 @@ impl Updater {
             }
             std::fs::rename(&part, &path)?;
         }
-        // shortcut: verifies GitHub's asset sha256 digest when present; upgrade to detached Ed25519 signature once release signing keys exist in CI.
-        if let Some(expected) = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
-            verify_sha256(&path, expected).inspect_err(|_| {
-                let _ = std::fs::remove_file(&path);
-            })?;
-        } else {
-            log::warn!("update: release asset {want} has no sha256 digest");
-        }
+        // Fail-closed: refuse to install any update asset that lacks a valid SHA-256 digest.
+        let Some(expected) = extract_sha256(asset) else {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("release asset {want} has no valid sha256 digest; refusing unverified update");
+        };
+        verify_sha256(&path, expected).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
@@ -477,6 +477,11 @@ fn run_detached(script: &str) {
     }
 }
 
+fn extract_sha256(asset: &serde_json::Value) -> Option<&str> {
+    let hex = asset["digest"].as_str()?.strip_prefix("sha256:")?.trim();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
 fn verify_sha256(path: &Path, expected_hex: &str) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path)?;
@@ -515,6 +520,10 @@ mod tests {
         let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         assert!(super::verify_sha256(&tmp, good).is_ok());
         assert!(super::verify_sha256(&tmp, "0000").is_err());
+        assert_eq!(super::extract_sha256(&serde_json::json!({"digest": format!("sha256:{good}")})), Some(good));
+        assert_eq!(super::extract_sha256(&serde_json::json!({})), None);
+        assert_eq!(super::extract_sha256(&serde_json::json!({"digest": "sha256:short"})), None);
+        assert_eq!(super::extract_sha256(&serde_json::json!({"digest": "md5:1234"})), None);
         let _ = std::fs::remove_file(&tmp);
     }
 }

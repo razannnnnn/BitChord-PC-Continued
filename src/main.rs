@@ -43,9 +43,17 @@ mod ytm;
 mod vault;
 mod ytmapi;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::unbounded;
+
+static NO_TRAY: AtomicBool = AtomicBool::new(false);
+
+/// True when launched with `--no-tray` (closing × always quits instead of hiding to tray).
+pub fn no_tray() -> bool {
+    NO_TRAY.load(Ordering::Relaxed)
+}
 
 /// Window size on first launch, and the smallest it may be (points).
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
@@ -53,8 +61,11 @@ pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
 fn main() -> eframe::Result {
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
-    let mut args = std::env::args_os().skip(1);
-    if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--no-tray") {
+        NO_TRAY.store(true, Ordering::Relaxed);
+    }
+    if let (Some(flag), Some(dir)) = (raw_args.first(), raw_args.get(1)) {
         // The parent hands its proxy setting down through the environment.
         proxy::init(std::path::Path::new(""));
         if flag == login::FLAG {
@@ -69,6 +80,9 @@ fn main() -> eframe::Result {
             turnstile::child_main(dir.into());
             return Ok(());
         }
+    }
+    if raw_args.iter().any(|a| a == "--show") && deeplink::forward_show() {
+        return Ok(());
     }
     // A party link (`bitchord://party/CODE` or the https invite page): hand it to the running
     // instance if there is one, else join once this one is up. Before `init_logging`,
@@ -217,6 +231,7 @@ fn main() -> eframe::Result {
     if run.is_err() && renderer == renderer::Renderer::Wgpu {
         log::error!("renderer: {} failed to start; switching back to OpenGL", renderer::api_name());
         let _ = renderer::save(&data_dir(), renderer::Renderer::OpenGl);
+        renderer::mark_healthy(&data_dir());
     }
     run
 }
@@ -251,8 +266,8 @@ fn init_logging() {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
         // The last run's log too: reopening the app after a problem would otherwise wipe it.
-        let _ = std::fs::rename(dir.join("ytm-rs.log"), dir.join("ytm-rs.prev.log"));
-        if let Ok(file) = std::fs::File::create(dir.join("ytm-rs.log")) {
+        let _ = std::fs::rename(dir.join("bitchord.log"), dir.join("bitchord.prev.log"));
+        if let Ok(file) = std::fs::File::create(dir.join("bitchord.log")) {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
@@ -260,7 +275,8 @@ fn init_logging() {
 }
 
 /// Settings, caches and the sign-in: `data` beside the portable build's exe, else the
-/// user's app data. Dev hook: YTM_DATA_DIR runs on a separate profile.
+/// user's app data. Keeps `%APPDATA%\ytm-rs` when an older install already populated it,
+/// and uses `%APPDATA%\bitchord` for fresh installs.
 fn data_dir() -> std::path::PathBuf {
     if let Some(d) = std::env::var_os("YTM_DATA_DIR") {
         return d.into();
@@ -268,5 +284,7 @@ fn data_dir() -> std::path::PathBuf {
     if let Some(dir) = update::portable_dir() {
         return dir.join("data");
     }
-    directories::ProjectDirs::from("", "", "ytm-rs").expect("no home directory").data_dir().to_path_buf()
+    let legacy = directories::ProjectDirs::from("", "", "ytm-rs").expect("no home directory").data_dir().to_path_buf();
+    let modern = directories::ProjectDirs::from("", "", "bitchord").expect("no home directory").data_dir().to_path_buf();
+    if modern.exists() || !legacy.exists() { modern } else { legacy }
 }

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::stream::Format;
 
@@ -526,8 +527,9 @@ fn off_version(measured_ms: u64, duration: Option<u32>) -> Option<u64> {
 }
 
 /// The chain is lossless or Atmos; a lossy copy from an addon isn't better than YouTube.
+/// A tiny known size (< 1 KiB) is a dead or guarded URL that answered the probe anyway.
 fn usable(stream: &Stream) -> bool {
-    stream.info.atmos || stream.info.lossless()
+    (stream.info.atmos || stream.info.lossless()) && stream.size >= 1024
 }
 
 /// What a pasted link really is, for the settings row that tests it: the addon's own name,
@@ -802,7 +804,7 @@ fn number_before(text: &str, unit: &str) -> Option<f64> {
 
 fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
     let mut scored: Vec<(Candidate, i32)> = candidates.drain(..).filter_map(|c| score(&c, title, artist, duration, prefer_atmos).map(|s| (c, s))).collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
     scored.into_iter().map(|(c, _)| c).collect()
 }
 
@@ -856,7 +858,7 @@ fn searchable_title(title: &str, artist: &str) -> String {
 }
 
 fn primary_artist(artist: &str) -> String {
-    artist.to_ascii_lowercase().split([',', '&', '/', ';', '·', '|']).next().unwrap_or("").trim().to_owned()
+    normalize_match_text(artist).split([',', '&', '/', ';', '·', '|']).next().unwrap_or("").trim().to_owned()
 }
 
 type TitleParts = (String, Vec<String>);
@@ -864,7 +866,7 @@ type TitleParts = (String, Vec<String>);
 /// A title split into its core words and its version markers.
 fn title_parts(raw: &str, artist: &str) -> TitleParts {
     let mut versions = BTreeSet::new();
-    let mut text = raw.to_ascii_lowercase().replace('&', " and ");
+    let mut text = normalize_match_text(raw).replace('&', " and ");
     for _ in 0..3 {
         let Some((start, end)) = bracket_span(&text) else { break };
         classify(&text[start + 1..end], &mut versions);
@@ -880,9 +882,6 @@ fn title_parts(raw: &str, artist: &str) -> TitleParts {
         if is_artist_name(&head, artist) {
             classify(&head, &mut versions);
             text = tail;
-        } else if is_artist_name(&tail, artist) {
-            classify(&tail, &mut versions);
-            text = head;
         } else {
             classify(&tail, &mut versions);
             text = head;
@@ -915,7 +914,10 @@ fn classify(segment: &str, versions: &mut BTreeSet<String>) {
     if matches!(joined.as_str(), "albumversion" | "originalversion" | "originalmix" | "singleversion" | "radioversion" | "radioedit" | "stereoversion" | "monoversion" | "studioversion" | "fullversion" | "standardversion" | "explicitversion" | "deluxeversion" | "originaltrack") {
         return;
     }
-    for word in words {
+    for mut word in words {
+        if word == "ライブ" {
+            word = "live".to_owned();
+        }
         if VERSION_WORDS.contains(&word.as_str()) {
             versions.insert(word);
         }
@@ -930,12 +932,12 @@ fn is_artist_name(text: &str, artist: &str) -> bool {
     if words.is_empty() {
         return false;
     }
-    let credited: Vec<String> = artist.to_ascii_lowercase().split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty()).collect();
+    let credited: Vec<String> = normalize_match_text(artist).split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty()).collect();
     words.iter().all(|w| credited.contains(w))
 }
 
 fn artist_names(value: &str) -> Vec<Vec<String>> {
-    let normalized = value.to_ascii_lowercase().trim().to_owned();
+    let normalized = normalize_match_text(value).trim().to_owned();
     if normalized.is_empty() || matches!(normalized.as_str(), "unknown" | "unknown artist" | "unknown artist(s)") {
         return Vec::new();
     }
@@ -979,8 +981,27 @@ fn contains_words(outer: &[String], inner: &[String]) -> bool {
     !inner.is_empty() && inner.len() <= outer.len() && (0..=outer.len() - inner.len()).any(|start| outer[start..start + inner.len()] == *inner)
 }
 
+fn normalize_match_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.nfkc() {
+        let mut buf = [0u8; 4];
+        let mut chars = ch.encode_utf8(&mut buf).nfd();
+        if let Some(first) = chars.next()
+            && first.is_ascii_alphabetic()
+        {
+            out.push(first.to_ascii_lowercase());
+            for c in chars.filter(|c| !is_combining_mark(*c)) {
+                out.extend(c.to_lowercase());
+            }
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
 fn clean(word: &str) -> String {
-    word.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+    word.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 const VERSION_WORDS: &[&str] = &[
@@ -1272,5 +1293,56 @@ mod tests {
         assert!(row(serde_json::json!({"audioModes": ["STEREO", "DOLBY_ATMOS"]})));
         assert!(row(serde_json::json!({"quality": "E-AC-3 JOC"})));
         assert!(!row(serde_json::json!({"audioMode": "STEREO", "format": "FLAC"})));
+    }
+
+    #[test]
+    fn non_latin_and_accented_titles_match_addons() {
+        let row = |title: &str, artist: &str| Candidate {
+            id: "1".into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration: Some(210),
+            quality: String::new(),
+            format: String::new(),
+            provider: String::new(),
+            atmos: false,
+            stream_url: None,
+        };
+        // Japanese, Korean, Arabic, Cyrillic, and accented Latin must not clean to empty.
+        assert!(score(&row("夜に駆ける", "YOASOBI"), "夜に駆ける", "YOASOBI", Some(210), false).is_some());
+        assert!(score(&row("밤양갱", "비비"), "밤양갱", "비비", Some(210), false).is_some());
+        assert!(score(&row("تملي معاك", "عمرو دياب"), "تملي معاك", "عمرو دياب", Some(210), false).is_some());
+        assert!(score(&row("Кино", "Группа крови"), "Кино", "Группа крови", Some(210), false).is_some());
+        assert!(score(&row("Café del Mar", "Édith Piaf"), "Cafe del Mar", "Edith Piaf", Some(210), false).is_some());
+        // Japanese live marker matches English live marker.
+        assert!(score(&row("アイドル (ライブ)", "YOASOBI"), "アイドル (Live)", "YOASOBI", Some(210), false).is_some());
+        assert!(score(&row("アイドル (ライブ)", "YOASOBI"), "アイドル", "YOASOBI", Some(210), false).is_none());
+    }
+
+    #[test]
+    fn tiny_stream_is_rejected_as_unusable() {
+        let make = |size: u64| Stream {
+            url: "https://example.invalid/stream".into(),
+            size,
+            duration_ms: 180_000,
+            format: Format::File { hint: "flac", mime: None },
+            info: Info {
+                source: "addon".into(),
+                host: "example.invalid".into(),
+                codec: "FLAC".into(),
+                quality: "LOSSLESS".into(),
+                bitrate_kbps: None,
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                atmos: false,
+                size,
+                duration_ms: 180_000,
+            },
+            data: None,
+        };
+        assert!(!usable(&make(256)));
+        assert!(usable(&make(10_000_000)));
+        assert!(usable(&make(UNKNOWN_SIZE)));
     }
 }

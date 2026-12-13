@@ -5,6 +5,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("assets/icon/icon.ico")
+            .set("CompanyName", "Razan")
+            .set("LegalCopyright", "Copyright (c) 2026 Razan")
+            .set("ProductName", "BitChord")
+            .set("FileDescription", "BitChord")
             .set_manifest(MANIFEST)
             .compile()
             .expect("failed to embed Windows icon");

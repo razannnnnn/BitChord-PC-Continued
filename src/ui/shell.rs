@@ -239,7 +239,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let p = app.page.clone();
     const APPLE: f32 = glyphs::APPLE_GLYPH;
     const LUCIDE: f32 = glyphs::LUCIDE_GLYPH;
-    nav(ui, glyphs::SEARCH, APPLE, "Search", Page::Search(String::new()), matches!(p, Page::Search(_)), &mut go_to);
+    nav(ui, glyphs::SEARCH, APPLE, "Search", Page::Search(String::new()), matches!(p, Page::Search(_) | Page::MoodGenre { .. }), &mut go_to);
     nav(ui, glyphs::HOME, APPLE, "Home", Page::Home, p == Page::Home, &mut go_to);
     nav(ui, glyphs::EXPLORE, APPLE, "New", Page::New, p == Page::New, &mut go_to);
     nav(ui, glyphs::LIBRARY, APPLE, "Library", Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
@@ -266,21 +266,36 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let mut hide: Option<String> = None;
 
     let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
-    // Room under the list: Settings, the app's sign-off, and the transfer card.
-    let bottom_h = if transferring { 112.0 } else { 48.0 };
-    let list_h = (ui.available_height() - bottom_h).max(0.0);
-    ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+    let ready = app.updater.as_ref().and_then(|u| match u.state() {
+        crate::update::State::Ready { version, .. } => Some(version),
+        _ => None,
+    });
+    // Exact pinned footer height so the playlist ScrollArea never overlaps the profile or Settings buttons.
+    let footer_h = 12.0 + 44.0 + 4.0 + 42.0 + if transferring { 68.0 } else { 0.0 } + if ready.is_some() { 56.0 } else { 0.0 };
+    let avail = ui.available_rect_before_wrap();
+    let list_h = (avail.height() - footer_h).max(0.0);
+    let list_rect = Rect::from_min_size(avail.min, vec2(avail.width(), list_h));
+    let footer_rect = Rect::from_min_max(pos2(avail.left(), (avail.bottom() - footer_h).max(list_rect.bottom())), avail.max);
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+        ui.set_clip_rect(list_rect);
         if !app.logged_in {
             app.transfer.ensure_account(&app.backend);
             let sp_account = app.transfer.account.lock().unwrap().clone();
             match sp_account {
                 crate::transfer::Account::SignedIn { library, .. } => {
-                    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 * (1.0 - t)), Sense::hover());
+                    let head_h = 20.0 * (1.0 - t);
+                    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), head_h), Sense::hover());
                     if a > 0.0 {
                         ui.painter().text(head.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, "SPOTIFY PLAYLISTS", theme::semibold(11.0), theme::with_alpha(theme::text_faint(), a));
                     }
                     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
-                    egui::ScrollArea::vertical().id_salt("sidebar-sp-pl").auto_shrink(false).scroll_bar_visibility(bars).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar-sp-pl")
+                        .max_height((list_rect.bottom() - ui.cursor().top()).max(0.0))
+                        .auto_shrink(false)
+                        .scroll_bar_visibility(bars)
+                        .show(ui, |ui| {
                         for e in library.iter() {
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                             if !ui.is_rect_visible(rect) {
@@ -346,7 +361,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             ui.painter().text(head.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, "PLAYLISTS", theme::semibold(11.0), theme::with_alpha(theme::text_faint(), a));
         }
         let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
-        egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).scroll_bar_visibility(bars).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar-pl")
+            .max_height((list_rect.bottom() - ui.cursor().top()).max(0.0))
+            .auto_shrink(false)
+            .scroll_bar_visibility(bars)
+            .show(ui, |ui| {
             // Last launch's list until the library arrives.
             let Some(playlists) = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref()) else {
                 // The spinner animates every frame: give up on a request that never answered.
@@ -431,44 +451,63 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     if let Some(id) = hide {
         app.hidden_playlists.insert(id);
     }
-    if let Some((dragged, target)) = reorder {
-        if let (Some(from), Some(to)) = (app.playlist_order.iter().position(|x| x == &dragged), app.playlist_order.iter().position(|x| x == &target)) {
-            let id = app.playlist_order.remove(from);
-            app.playlist_order.insert(to.min(app.playlist_order.len()), id);
-        }
+    if let Some((dragged, target)) = reorder
+        && let (Some(from), Some(to)) = (app.playlist_order.iter().position(|x| x == &dragged), app.playlist_order.iter().position(|x| x == &target))
+    {
+        let id = app.playlist_order.remove(from);
+        app.playlist_order.insert(to.min(app.playlist_order.len()), id);
     }
-    let ready = app.updater.as_ref().and_then(|u| match u.state() {
-        crate::update::State::Ready { version, .. } => Some(version),
-        _ => None,
-    });
     let mut restart = false;
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings, &mut go_to);
-        if transferring {
-            super::transfer::sidebar_card(app, ui, collapsed, a, ICON_X);
-        }
-        if let Some(v) = &ready {
-            ui.add_space(6.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            let mut resp = named(resp, "Restart to update").on_hover_cursor(egui::CursorIcon::PointingHand);
-            if collapsed {
-                resp = resp.on_hover_text(format!("Restart to update to BitChord {v}"));
+    let mut open_account = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        ui.set_clip_rect(footer_rect);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+        ui.painter().rect_filled(Rect::from_min_size(pos2(sep.left() + 4.0, sep.center().y), vec2((sep.width() - 8.0).max(0.0), 1.0)), 0.0, theme::glass(0.08));
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings && app.settings_cat != Some(super::SettingsCat::Account), &mut go_to);
+            if sidebar_profile(app, ui, collapsed, a, ICON_X, full_w, p == Page::Settings && app.settings_cat == Some(super::SettingsCat::Account)) {
+                open_account = true;
             }
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
-            glyphs::draw(ui, pos2(rect.left() + ICON_X, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
-            if a > 0.0 {
-                ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, "Restart to update", theme::semibold(13.5), theme::with_alpha(theme::text(), a));
-                ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
+            if transferring {
+                super::transfer::sidebar_card(app, ui, collapsed, a, ICON_X);
             }
-            restart = resp.clicked();
-        }
+            if let Some(v) = &ready {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                let mut resp = named(resp, "Restart to update").on_hover_cursor(egui::CursorIcon::PointingHand);
+                if collapsed {
+                    resp = resp.on_hover_text(format!("Restart to update to BitChord {v}"));
+                }
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
+                glyphs::draw(ui, pos2(rect.left() + ICON_X, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
+                if a > 0.0 {
+                    ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, "Restart to update", theme::semibold(13.5), theme::with_alpha(theme::text(), a));
+                    ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
+                }
+                restart = resp.clicked();
+            }
+        });
     });
     if restart {
         app.restart_to_update(ui.ctx());
     }
-    if let Some(page) = go_to {
-        if matches!(page, Page::Search(_)) {
+    if open_account {
+        app.np_open = false;
+        if app.page != Page::Settings {
+            app.go(Page::Settings);
+        }
+        app.settings_search.clear();
+        app.jam_open = false;
+        app.spotify_open = false;
+        app.settings_cat = Some(super::SettingsCat::Account);
+    } else if let Some(page) = go_to {
+        if matches!(page, Page::Settings) && app.page == Page::Settings {
+            app.jam_open = false;
+            app.spotify_open = false;
+            app.settings_cat = None;
+        } else if matches!(page, Page::Search(_)) {
             // Search lands on the search page with the caret in the box; already there,
             // it just brings the box back.
             app.search_refocus = true;
@@ -481,6 +520,54 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Profile button in the bottom-left sidebar, right above Settings.
+fn sidebar_profile(app: &App, ui: &mut Ui, collapsed: bool, a: f32, icon_x: f32, full_w: f32, selected: bool) -> bool {
+    let sp_name = match &*app.transfer.account.lock().unwrap() {
+        crate::transfer::Account::SignedIn { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let (title, sub) = if app.logged_in {
+        (app.account_name.as_deref().unwrap_or("Account"), "Google")
+    } else if let Some(name) = &sp_name {
+        (if name.is_empty() { "Spotify" } else { name.as_str() }, "Spotify")
+    } else {
+        ("Sign in", "Account")
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    let mut resp = named(resp, "Account").on_hover_cursor(egui::CursorIcon::PointingHand);
+    if collapsed {
+        resp = resp.on_hover_text(title);
+    }
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let bg_a = 0.06 * h + if selected { 0.10 } else { 0.0 };
+    if bg_a > 0.001 {
+        ui.painter().rect_filled(rect, 10.0, theme::glass(bg_a));
+    }
+    let av = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(30.0));
+    if app.logged_in {
+        ui.painter().circle_filled(av.center(), 15.0, theme::lerp_color(app.accent_color(), Color32::BLACK, 0.35));
+        if let Some(avatar) = &app.account_avatar {
+            widgets::paint_remote(ui, avatar, av, 15.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            let initial = app.account_name.as_deref().and_then(|n| n.chars().next()).unwrap_or('?');
+            ui.painter().text(av.center(), Align2::CENTER_CENTER, initial, theme::bold(14.0), Color32::WHITE);
+        }
+    } else if let Some(name) = &sp_name {
+        let sp_initial = name.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('S');
+        ui.painter().circle_filled(av.center(), 15.0, Color32::from_rgb(0x1E, 0xD7, 0x60));
+        ui.painter().text(av.center(), Align2::CENTER_CENTER, sp_initial, theme::bold(14.0), Color32::from_rgb(12, 12, 12));
+    } else {
+        ui.painter().circle_filled(av.center(), 15.0, theme::glass(0.12));
+        icon_at(ui, av.center(), icon::USER, 15.0, theme::text_dim());
+    }
+    if a > 0.0 {
+        let max_w = (full_w - 56.0).max(20.0);
+        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 5.0), title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), max_w);
+        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 23.0), sub, theme::regular(11.5), theme::with_alpha(theme::text_dim(), a), max_w);
+    }
+    resp.clicked()
+}
+
 // ------------------------------------------------------------------ top bar
 
 pub fn top_bar(app: &mut App, ui: &mut Ui) {
@@ -488,49 +575,22 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // Its focus flag is left alone here: the page still has to see it before the box
     // is drawn, or it would keep overwriting what's being typed with the page's query.
     app.search_rect = None;
-    // Painted over the panel's top-right rather than laid out: the page's heading can
-    // then start on the title bar's line instead of under a row kept for the avatar.
+    // Reserve the titlebar strip so page content (and scrolled shelf `<` `>` arrows)
+    // clip cleanly below the Windows Minimize/Maximize/Close buttons.
     let panel = ui.max_rect();
-    let row = Rect::from_min_size(panel.min, vec2(panel.width(), 44.0));
-    let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
-    let at = pos2(right - 36.0, panel.top());
-    // Its own layer, above the pages: a page's header art scrolls up into this corner
-    // and would otherwise cover the picture and take its clicks.
-    egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
-        let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-        let resp = named(resp, "Account").on_hover_cursor(egui::CursorIcon::PointingHand);
-        let sp_name = match &*app.transfer.account.lock().unwrap() {
-            crate::transfer::Account::SignedIn { name, .. } => Some(name.clone()),
-            _ => None,
-        };
-        let initial = app.account_name.as_deref().and_then(|n| n.chars().next()).unwrap_or('?');
-        if app.logged_in {
-            ui.painter().circle_filled(r.center(), 18.0, theme::lerp_color(app.accent_color(), Color32::BLACK, 0.35));
-            if let Some(avatar) = &app.account_avatar {
-                widgets::paint_remote(ui, avatar, r, 18.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            } else {
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::bold(16.0), Color32::WHITE);
-            }
-        } else if let Some(name) = &sp_name {
-            let sp_initial = name.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('S');
-            ui.painter().circle_filled(r.center(), 18.0, Color32::from_rgb(0x1E, 0xD7, 0x60));
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, sp_initial, theme::bold(16.0), Color32::from_rgb(12, 12, 12));
+    let bar_h = if super::titlebar::custom() { (super::titlebar::HEIGHT - panel.top()).max(36.0) } else { 12.0 };
+    let (row, _) = ui.allocate_exact_size(vec2(panel.width(), bar_h), Sense::hover());
+    if app.loading {
+        let right = row.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
+        let y = if super::titlebar::custom() {
+            ui.ctx().content_rect().top() + (super::titlebar::HEIGHT - 20.0) / 2.0
         } else {
-            ui.painter().circle_filled(r.center(), 18.0, theme::glass(0.12));
-            icon_at(ui, r.center(), icon::USER, 18.0, theme::text_dim());
-        }
-        if resp.clicked() {
-            if !app.logged_in && sp_name.is_some() {
-                app.spotify_open = true;
-            }
-            app.actions.push(Action::Go(Page::Settings));
-        }
-        if app.loading {
-            let spin = Rect::from_min_size(r.min + vec2(-34.0, 8.0), Vec2::splat(20.0));
-            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(spin));
-            cui.spinner();
-        }
-    });
+            row.center().y - 10.0
+        };
+        egui::Area::new(ui.scope_id().with("top-loading")).order(egui::Order::Middle).fixed_pos(pos2(right - 22.0, y)).show(ui.ctx(), |ui| {
+            ui.spinner();
+        });
+    }
 }
 
 /// The search pill: typeahead, suggestions and Enter to search. The Search page draws
@@ -570,10 +630,18 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
             }
         });
     }
+    let hint = match app.search_filter {
+        super::SearchFilter::All => "Search songs, playlists, artists, albums",
+        super::SearchFilter::Songs => "Search songs",
+        super::SearchFilter::Albums => "Search albums",
+        super::SearchFilter::Artists => "Search artists",
+        super::SearchFilter::Playlists => "Search playlists",
+        super::SearchFilter::Videos => "Search videos",
+    };
     let edit = ui.put(
         inner,
         egui::TextEdit::singleline(&mut app.search_text)
-            .hint_text(egui::RichText::new("Search songs, albums, artists, podcasts").color(theme::text_faint()))
+            .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
             .font(theme::regular(15.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)

@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// The name the desktop build has always given: the signature service and Wikimedia
 /// both refuse a request that carries no user agent.
-const USER_AGENT: &str = "BitChord-Desktop/1.8 (https://github.com/jackychan4891/BitChord-PC-Continued)";
+const USER_AGENT: &str = "BitChord-Desktop/1.8 (https://github.com/razannnnnn/BitChord-PC-Continued)";
 
 /// A signature ready to be drawn: pixels whitened, alpha kept, so it reads as ink
 /// over the artist's banner.
@@ -152,7 +152,7 @@ pub async fn lookup(http: &reqwest::Client, endpoint: &str, name: &str) -> Optio
     // A 960 px Wikimedia raster is more than the header ever draws: cap it so a
     // handful of visited artists can't hold a page's worth of textures.
     let img = if img.width() > 720 {
-        let h = (u32::from(img.height()) * 720 / img.width()).max(1) as u32;
+        let h = (img.height() * 720 / img.width()).max(1);
         image::imageops::resize(&img, 720, h, image::imageops::FilterType::Lanczos3)
     } else {
         img
@@ -167,8 +167,8 @@ pub async fn lookup(http: &reqwest::Client, endpoint: &str, name: &str) -> Optio
 /// as the ink instead.
 fn ink(img: &image::RgbaImage) -> Signature {
     let mut rgba = img.as_raw().clone();
-    let transparent = rgba.chunks_exact(4).any(|p| p[3] < 250);
-    for p in rgba.chunks_exact_mut(4) {
+    let transparent = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
+    for p in rgba.as_chunks_mut::<4>().0 {
         let a = if transparent {
             p[3]
         } else {

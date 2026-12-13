@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -106,7 +107,8 @@ enum Claim {
 pub struct Shared {
     inner: Mutex<Inner>,
     ready: Condvar,
-    pub total: u64,
+    total: AtomicU64,
+    unknown_size: bool,
     /// Track length reported by the stream metadata (0 if unknown).
     pub duration_ms: u64,
     /// YouTube's loudness for this stream, in dB above its -14 LUFS target.
@@ -143,7 +145,8 @@ impl Shared {
                 fetched: 0,
             }),
             ready: Condvar::new(),
-            total,
+            total: AtomicU64::new(total),
+            unknown_size: total == crate::hires::UNKNOWN_SIZE,
             duration_ms,
             loudness_db,
             tempo: Arc::new(std::sync::OnceLock::new()),
@@ -152,12 +155,6 @@ impl Shared {
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
         })
-    }
-
-    /// A buffer that already holds the whole file (a downloaded song).
-    pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
-        // Saved songs are AAC (downloads take that stream).
-        Self::from_bytes_with_format(data, duration_ms, loudness_db, Format::Aac, None)
     }
 
     /// A buffer that's already whole, in whatever container it was decoded to.
@@ -179,10 +176,14 @@ impl Shared {
         shared
     }
 
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Acquire)
+    }
+
     /// The whole file, once every block has arrived (a download nobody's reading).
     pub fn bytes(&self) -> Option<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
-        let mut out = Vec::with_capacity(self.total as usize);
+        let mut out = Vec::with_capacity(self.total() as usize);
         for b in &inner.blocks {
             out.extend_from_slice(b.as_ref()?);
         }
@@ -260,9 +261,22 @@ impl Shared {
         self.ready.notify_all();
     }
 
+    fn finish_unknown(&self, actual: u64) {
+        let used = actual.div_ceil(BLOCK) as usize;
+        let mut inner = self.inner.lock().unwrap();
+        self.total.store(actual, Ordering::Release);
+        inner.blocks.truncate(used);
+        inner.in_flight.truncate(used);
+        inner.ever.truncate(used);
+        inner.limit = inner.limit.min(used);
+        inner.fetched = inner.fetched.min(used);
+        self.done.send_replace(true);
+        self.ready.notify_all();
+    }
+
     fn range(&self, idx: usize) -> (u64, u64) {
         let start = idx as u64 * BLOCK;
-        (start, (start + BLOCK).min(self.total) - 1)
+        (start, (start + BLOCK).min(self.total()) - 1)
     }
 }
 
@@ -333,7 +347,7 @@ pub async fn download(http: reqwest::Client, url: String, ua: String, shared: Ar
                     } else {
                         match ranging {
                             Ranging::Query => fetch(&client, &format!("{url}&range={a}-{b}"), &ua, b - a + 1).await,
-                            Ranging::Header => fetch_range(&client, &url, &ua, a, b, shared.total).await,
+                            Ranging::Header => fetch_range(&client, &url, &ua, a, b, shared.total()).await,
                         }
                     };
                     match res {
@@ -444,6 +458,7 @@ async fn download_whole(http: &reqwest::Client, url: &str, ua: &str, shared: &Ar
         .map_err(|_| stalled())?
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
+        let expected = if shared.unknown_size { resp.content_length().filter(|&n| n > 0) } else { Some(shared.total()) };
         let block = BLOCK as usize;
         let blocks = shared.inner.lock().unwrap().blocks.len();
         let mut buf = bytes::BytesMut::with_capacity(block);
@@ -459,9 +474,16 @@ async fn download_whole(http: &reqwest::Client, url: &str, ua: &str, shared: &Ar
                 return anyhow::Ok(());
             }
         }
-        anyhow::ensure!(received == shared.total, "short read: {received} of {} bytes", shared.total);
-        if idx < blocks {
+        if let Some(exp) = expected {
+            anyhow::ensure!(received == exp, "short read: {received} of {exp} bytes");
+        } else {
+            anyhow::ensure!(received > 0, "empty stream");
+        }
+        if !buf.is_empty() && idx < blocks {
             shared.put(idx, buf.split().freeze());
+        }
+        if shared.unknown_size {
+            shared.finish_unknown(received);
         }
         anyhow::Ok(())
     }
@@ -516,11 +538,14 @@ impl Drop for StreamReader {
 
 impl Read for StreamReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.pos >= self.shared.total {
+        if out.is_empty() || self.pos >= self.shared.total() {
             return Ok(0);
         }
         let idx = (self.pos / BLOCK) as usize;
         let mut inner = self.shared.inner.lock().unwrap();
+        if self.pos >= self.shared.total() || idx >= inner.blocks.len() {
+            return Ok(0);
+        }
         inner.want = idx;
         if idx != self.block {
             self.block = idx;
@@ -531,7 +556,7 @@ impl Read for StreamReader {
                 self.shared.changed.notify_waiters();
             }
         }
-        while inner.blocks[idx].is_none() {
+        while idx < inner.blocks.len() && inner.blocks[idx].is_none() {
             if let Some(e) = &inner.error {
                 return Err(io::Error::other(e.clone()));
             }
@@ -539,9 +564,17 @@ impl Read for StreamReader {
                 return Err(io::Error::other("download cancelled"));
             }
             inner = self.shared.ready.wait(inner).unwrap();
+            if self.pos >= self.shared.total() || idx >= inner.blocks.len() {
+                return Ok(0);
+            }
         }
-        let block = inner.blocks[idx].as_ref().unwrap();
+        let Some(block) = inner.blocks.get(idx).and_then(|b| b.as_ref()) else {
+            return Ok(0);
+        };
         let off = (self.pos - idx as u64 * BLOCK) as usize;
+        if off >= block.len() {
+            return Ok(0);
+        }
         let n = out.len().min(block.len() - off);
         out[..n].copy_from_slice(&block[off..off + n]);
         self.pos += n as u64;
@@ -551,7 +584,7 @@ impl Read for StreamReader {
 
 impl Seek for StreamReader {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let total = self.shared.total as i64;
+        let total = self.shared.total() as i64;
         let new = match to {
             SeekFrom::Start(p) => p as i64,
             SeekFrom::End(off) => total + off,
@@ -570,7 +603,7 @@ impl Seek for StreamReader {
 /// download). Opus ones are always seekable: WebM's index is at the start. Raw PCM
 /// (decoded in-process, e.g. Dolby Atmos) plays straight from the buffer.
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
-    let size = shared.total;
+    let size = shared.total();
     match shared.format {
         Format::Opus => {
             let duration_ms = shared.duration_ms;
@@ -586,8 +619,7 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
                 .with_hint("m4a");
             Ok(TrackDecoder::Rodio(builder.build()?))
         }
-        Format::File { ref hint, ref mime } => {
-            let hint = *hint;
+        Format::File { hint, ref mime } => {
             let mime = mime.clone();
             let builder = rodio::Decoder::builder()
                 .with_data(StreamReader::new(shared))
@@ -620,7 +652,7 @@ impl Stats {
     pub fn of(shared: &Shared, decoder: &TrackDecoder) -> Self {
         let rate = rodio::Source::sample_rate(decoder).get();
         let channels = rodio::Source::channels(decoder).get();
-        Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels)
+        Self::from_parts(&shared.format, shared.info.as_ref(), shared.total(), shared.duration_ms, rate, channels)
     }
 
     fn from_parts(format: &Format, info: Option<&crate::hires::Info>, size: u64, duration_ms: u64, sample_rate: u32, channels: u16) -> Self {
@@ -744,7 +776,7 @@ impl rodio::Source for PcmSource {
     /// `from` rate for the whole player — the 44.1 kHz song after this one is then
     /// resampled as if it were 48 kHz and plays about 9 % fast.
     fn current_span_len(&self) -> Option<usize> {
-        let left = self.reader.shared.total.saturating_sub(self.reader.pos) as usize / 2;
+        let left = self.reader.shared.total().saturating_sub(self.reader.pos) as usize / 2;
         let ch = self.channels.max(1) as usize;
         Some(left / ch * ch)
     }
@@ -780,5 +812,19 @@ mod tests {
         let out: Vec<f32> = rodio::source::UniformSourceIterator::new(rx, nz16(2), nz32(48_000)).collect();
         let second = out.iter().skip(48_000 * 2).filter(|&&x| (x - 1.0).abs() < 1e-3).count() / 2;
         assert!((second as i64 - 48_000).abs() < 200, "the 44.1 kHz song came out as {second} frames, not 48000");
+    }
+
+    #[test]
+    fn unknown_size_stream_reaches_clean_eof() {
+        use std::io::Read;
+        let shared = super::Shared::new(crate::hires::UNKNOWN_SIZE, 10_000, None, super::Format::Aac, None, false);
+        let payload = vec![0x42u8; 1024];
+        shared.put(0, bytes::Bytes::from(payload.clone()));
+        shared.finish_unknown(payload.len() as u64);
+        assert_eq!(shared.total(), 1024);
+        let mut reader = super::StreamReader::new(shared);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
     }
 }

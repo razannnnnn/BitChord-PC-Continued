@@ -14,17 +14,44 @@ pub enum Renderer {
 }
 
 static ACTIVE: OnceLock<Renderer> = OnceLock::new();
+const PENDING: &str = "renderer_pending";
 
-/// The saved choice; wgpu falls back to OpenGL when no adapter for it answers, since a
-/// window that fails to open can't be switched back from inside the app.
+/// The saved choice; wgpu falls back to OpenGL when no adapter for it answers, or when
+/// the previous wgpu launch crashed before drawing its first frame (issue #54).
 pub fn init(data_dir: &Path) -> Renderer {
-    let mut r = load(data_dir);
-    if r == Renderer::Wgpu && !available() {
-        log::warn!("renderer: no {} adapter; drawing with OpenGL", api_name());
-        r = Renderer::OpenGl;
-    }
+    let r = resolve_for_launch(data_dir, available);
     let _ = ACTIVE.set(r);
     r
+}
+
+fn resolve_for_launch(data_dir: &Path, probe: impl FnOnce() -> bool) -> Renderer {
+    let mut r = load(data_dir);
+    let pending = data_dir.join(PENDING);
+    if r == Renderer::Wgpu {
+        if pending.exists() {
+            log::warn!("renderer: previous {} launch did not complete; reverting to OpenGL", api_name());
+            let _ = std::fs::remove_file(&pending);
+            let _ = save(data_dir, Renderer::OpenGl);
+            r = Renderer::OpenGl;
+        } else if !probe() {
+            log::warn!("renderer: no {} adapter; drawing with OpenGL", api_name());
+            r = Renderer::OpenGl;
+        } else {
+            let _ = std::fs::create_dir_all(data_dir);
+            let _ = std::fs::write(&pending, "1");
+        }
+    } else if pending.exists() {
+        let _ = std::fs::remove_file(&pending);
+    }
+    r
+}
+
+/// Called once the first UI frame renders, clearing the startup crash-guard sentinel.
+pub fn mark_healthy(data_dir: &Path) {
+    let pending = data_dir.join(PENDING);
+    if pending.exists() {
+        let _ = std::fs::remove_file(pending);
+    }
 }
 
 /// The renderer this run draws with.
@@ -66,4 +93,35 @@ fn available() -> bool {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else { return false };
     let adapter = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
     adapter.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgpu_crash_guard_reverts_to_opengl_after_failed_start() {
+        let dir = std::env::temp_dir().join(format!("bitchord-renderer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save(&dir, Renderer::Wgpu).unwrap();
+
+        // First launch writes the pending sentinel and proceeds with Wgpu.
+        assert_eq!(resolve_for_launch(&dir, || true), Renderer::Wgpu);
+        assert!(dir.join(PENDING).exists());
+
+        // Simulate a hard crash before mark_healthy: next launch must revert to OpenGL.
+        assert_eq!(resolve_for_launch(&dir, || true), Renderer::OpenGl);
+        assert_eq!(load(&dir), Renderer::OpenGl);
+        assert!(!dir.join(PENDING).exists());
+
+        // Healthy start clears the sentinel so subsequent launches stay on Wgpu.
+        save(&dir, Renderer::Wgpu).unwrap();
+        assert_eq!(resolve_for_launch(&dir, || true), Renderer::Wgpu);
+        mark_healthy(&dir);
+        assert!(!dir.join(PENDING).exists());
+        assert_eq!(resolve_for_launch(&dir, || true), Renderer::Wgpu);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

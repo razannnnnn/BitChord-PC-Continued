@@ -151,3 +151,22 @@ pub struct Chip {
     pub params: Option<String>,
     pub selected: bool,
 }
+
+/// One server-defined group of mood/genre tiles from `FEmusic_moods_and_genres`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoodGenreSection {
+    pub title: String,
+    pub items: Vec<MoodGenre>,
+}
+
+/// A mood or genre category card and the exact browse request behind it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoodGenre {
+    pub title: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+    /// First real cover photo borrowed from this category's playlist shelves.
+    pub thumb: Option<String>,
+    /// YouTube Music's own stripe colour (ARGB), when provided.
+    pub stripe_color: Option<u32>,
+}

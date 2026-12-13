@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::backend::{ArtistPage, Collection};
-use crate::model::{Card, Chip, Link, Shelf, ShelfKind, Target, Thumb, Track};
+use crate::model::{Card, Chip, Link, MoodGenre, MoodGenreSection, Shelf, ShelfKind, Target, Thumb, Track};
 use crate::ytmapi::Api;
 
 pub struct HomePage {
@@ -43,6 +43,137 @@ pub async fn home_more(api: &Api, token: &str, auth: bool) -> anyhow::Result<Hom
     Ok(HomePage { chips: vec![], shelves: shelves(&sec["contents"]), continuation: continuation(sec) })
 }
 
+/// Server-defined mood & genre category grids (`FEmusic_moods_and_genres`).
+pub async fn mood_and_genres(api: &Api, auth: bool) -> anyhow::Result<Vec<MoodGenreSection>> {
+    let v = api.call("browse", json!({ "browseId": "FEmusic_moods_and_genres" }), auth).await?;
+    Ok(parse_mood_and_genres(&v))
+}
+
+/// Playlist shelves behind a single mood/genre category button.
+pub async fn mood_genre_shelves(api: &Api, browse_id: &str, params: Option<&str>, auth: bool) -> anyhow::Result<Vec<Shelf>> {
+    let mut body = json!({ "browseId": browse_id });
+    if let Some(p) = params {
+        body["params"] = json!(p);
+    }
+    let v = api.call("browse", body, auth).await?;
+    Ok(parse_mood_genre_shelves(&v))
+}
+
+/// First real cover photo from a category's playlist shelves, sized for a genre banner card.
+pub fn first_shelf_thumb(shelves: &[Shelf]) -> Option<String> {
+    for shelf in shelves {
+        match &shelf.kind {
+            ShelfKind::Cards(cards) => {
+                for c in cards {
+                    if let Some(url) = crate::model::pick(&c.thumbs, 300) {
+                        return Some(crate::model::sized(url, 544));
+                    }
+                }
+            }
+            ShelfKind::Songs { tracks, .. } => {
+                for t in tracks {
+                    if let Some(url) = crate::model::pick(&t.thumbs, 300) {
+                        return Some(crate::model::sized(url, 544));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_mood_and_genres(v: &Value) -> Vec<MoodGenreSection> {
+    let contents = &v["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"];
+    let parsed: Vec<MoodGenreSection> = arr(contents)
+        .iter()
+        .filter_map(|section| {
+            let grid = &section["gridRenderer"];
+            if grid.is_null() {
+                return None;
+            }
+            let title = text(&grid["header"]["gridHeaderRenderer"]["title"])?;
+            let items: Vec<MoodGenre> = arr(&grid["items"])
+                .iter()
+                .filter_map(|item| {
+                    let button = &item["musicNavigationButtonRenderer"];
+                    if button.is_null() {
+                        return None;
+                    }
+                    let ep = if !button["clickCommand"]["browseEndpoint"].is_null() {
+                        &button["clickCommand"]["browseEndpoint"]
+                    } else {
+                        &button["navigationEndpoint"]["browseEndpoint"]
+                    };
+                    let browse_id = ep["browseId"].as_str()?.to_owned();
+                    let label = text(&button["buttonText"])?;
+                    if label.trim().is_empty() {
+                        return None;
+                    }
+                    let stripe_color = button["solid"]["leftStripeColor"]
+                        .as_u64()
+                        .map(|n| n as u32)
+                        .or_else(|| button["solid"]["leftStripeColor"].as_i64().map(|n| n as u32))
+                        .or_else(|| button["solid"]["leftStripeColor"].as_str().and_then(|s| s.parse::<i64>().ok()).map(|n| n as u32));
+                    Some(MoodGenre {
+                        title: label,
+                        browse_id,
+                        params: ep["params"].as_str().map(str::to_owned),
+                        thumb: None,
+                        stripe_color,
+                    })
+                })
+                .collect();
+            (!title.trim().is_empty() && !items.is_empty()).then_some(MoodGenreSection { title, items })
+        })
+        .collect();
+    // Drop the signed-in "For you" shortcut grid when it merely repeats buttons present in later sections.
+    parsed
+        .iter()
+        .enumerate()
+        .filter(|(idx, section)| {
+            if section.title.eq_ignore_ascii_case("For you") {
+                return false;
+            }
+            let repeats_later = parsed.iter().skip(idx + 1).any(|later| {
+                section.items.iter().any(|item| {
+                    later.items.iter().any(|other| other.browse_id == item.browse_id && other.params == item.params)
+                })
+            });
+            !repeats_later
+        })
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
+fn parse_mood_genre_shelves(v: &Value) -> Vec<Shelf> {
+    let contents = &v["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"];
+    arr(contents)
+        .iter()
+        .filter_map(|s| {
+            if let Some(sh) = shelf(s) {
+                return Some(sh);
+            }
+            let grid = &s["gridRenderer"];
+            if !grid.is_null() {
+                let title = text(&grid["header"]["gridHeaderRenderer"]["title"]).unwrap_or_else(|| "Playlists".into());
+                let cards: Vec<Card> = arr(&grid["items"]).iter().filter(|i| !is_video(i)).filter_map(|i| two_row(&i["musicTwoRowItemRenderer"])).collect();
+                if !cards.is_empty() {
+                    return Some(Shelf { title, strapline: None, strap_thumb: None, kind: ShelfKind::Cards(cards) });
+                }
+            }
+            let list = &s["musicShelfRenderer"];
+            if !list.is_null() {
+                let title = text(&list["title"]).unwrap_or_else(|| "Songs".into());
+                let tracks: Vec<Track> = arr(&list["contents"]).iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect();
+                if !tracks.is_empty() {
+                    return Some(Shelf { title, strapline: None, strap_thumb: None, kind: ShelfKind::Songs { tracks, rows: 4 } });
+                }
+            }
+            None
+        })
+        .collect()
+}
+
 // ----------------------------------------------------------------------- search
 
 /// `search` filters, as the chips on music.youtube.com's results set them.
@@ -50,8 +181,10 @@ pub enum Filter {
     Songs,
     Albums,
     Artists,
-    /// Playlists made by YouTube Music (not the community ones).
+    /// Unified playlists filter (community + official playlists, matching BitChord-Desktop-Revived).
     Playlists,
+    /// Featured editorial playlists made by YouTube Music.
+    FeaturedPlaylists,
     Videos,
     /// Podcast episodes, which play like songs.
     Episodes,
@@ -63,7 +196,8 @@ impl Filter {
             Filter::Songs => "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
             Filter::Albums => "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
             Filter::Artists => "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
-            Filter::Playlists => "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D",
+            Filter::Playlists => "EgWKAQIoAWoKEAkQChAFEAMQBA==",
+            Filter::FeaturedPlaylists => "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D",
             Filter::Videos => "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
             Filter::Episodes => "EgWKAQJIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
         }
@@ -2036,6 +2170,63 @@ mod tests {
         assert!(!row("MUSIC_VIDEO_TYPE_ATV"));
         // User uploads and covers have no song version to look for.
         assert!(!row("MUSIC_VIDEO_TYPE_UGC"));
+    }
+
+    #[test]
+    fn mood_and_genres_parser_drops_duplicate_for_you_grid_and_reads_stripe_color() {
+        let btn = |label: &str, id: &str, params: &str, color: u32| {
+            json!({
+                "musicNavigationButtonRenderer": {
+                    "buttonText": { "runs": [{ "text": label }] },
+                    "solid": { "leftStripeColor": color },
+                    "clickCommand": { "browseEndpoint": { "browseId": id, "params": params } }
+                }
+            })
+        };
+        let payload = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "gridRenderer": {
+                                                "header": { "gridHeaderRenderer": { "title": { "runs": [{ "text": "Untuk Anda" }] } } },
+                                                "items": [btn("Chill", "FEmusic_moods_and_genres_category", "p_chill", 0xFF7090C8)]
+                                            }
+                                        },
+                                        {
+                                            "gridRenderer": {
+                                                "header": { "gridHeaderRenderer": { "title": { "runs": [{ "text": "Moods & moments" }] } } },
+                                                "items": [
+                                                    btn("Chill", "FEmusic_moods_and_genres_category", "p_chill", 0xFF7090C8),
+                                                    btn("Focus", "FEmusic_moods_and_genres_category", "p_focus", 0xFF9C8AC0)
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "gridRenderer": {
+                                                "header": { "gridHeaderRenderer": { "title": { "runs": [{ "text": "Genres" }] } } },
+                                                "items": [btn("Indonesian Pop", "FEmusic_moods_and_genres_category", "p_idpop", 0xFFCC6A55)]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let sections = parse_mood_and_genres(&payload);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Moods & moments");
+        assert_eq!(sections[0].items.len(), 2);
+        assert_eq!(sections[0].items[0].stripe_color, Some(0xFF7090C8));
+        assert_eq!(sections[1].title, "Genres");
+        assert_eq!(sections[1].items[0].title, "Indonesian Pop");
     }
 
     /// A signed-out search for the songs of a few music videos. Run alone:

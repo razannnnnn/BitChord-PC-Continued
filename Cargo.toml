@@ -3,7 +3,8 @@ name = "bitchord"
 version = "2.0.2"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/jackychan4891/BitChord-PC-Continued"
+authors = ["Razan"]
+repository = "https://github.com/razannnnnn/BitChord-PC-Continued"
 description = "Native BitChord client"
 
 [dependencies]
@@ -72,7 +73,7 @@ libc = "0.2"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
 # Unwind, not abort: a panic while handling one request (in a library or a parser)

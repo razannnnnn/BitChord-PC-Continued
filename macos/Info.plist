@@ -11,7 +11,7 @@
 	<key>CFBundleIconFile</key>
 	<string>bitchord</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.jackychan4891.bitchord</string>
+	<string>io.github.razannnnnn.bitchord</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -28,6 +28,8 @@
 	<string>11.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Razan</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 </dict>

@@ -2214,6 +2214,7 @@ fn convolve(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32], horizon
 
 /// A romanization pill into an alpha bitmap, anti-aliased like egui's rect: the 5% fill
 /// with its 1-point 10% border inside (`min`/`size`/`radius` in bitmap pixels).
+#[allow(clippy::too_many_arguments)]
 fn paint_pill(buf: &mut [f32], w: usize, h: usize, min: Vec2, size: Vec2, radius: f32, ppp: f32, alpha: f32) {
     if alpha <= 0.0 {
         return;
@@ -2345,7 +2346,7 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
             painter.circle_filled(c, r, theme::with_alpha(cfg.active, lit * alpha));
         }
     }
-    (into >= 0.0 && into <= GAP_ENTER) || t < b.start + step * GAP_DOTS as f64 || (t >= exit_start && t < until)
+    (0.0..=GAP_ENTER).contains(&into) || t < b.start + step * GAP_DOTS as f64 || (t >= exit_start && t < until)
 }
 
 /// Dev hook: YTM_LYR_OFF=glow,blur,view leaves those parts out (memory breakdowns).
@@ -2641,7 +2642,7 @@ mod tests {
         assert!((held_glow(2.9, 3.0, from) - top).abs() < 0.05, "holds at {top}");
         // Released after the word ends, and gone once the release is through.
         assert!(held_glow(3.4, 3.0, from) < top);
-        assert_eq!(held_glow(3.0 + GLOW_RELEASE as f64 + 0.1, 3.0, from), 0.0);
+        assert_eq!(held_glow(3.0 + GLOW_RELEASE + 0.1, 3.0, from), 0.0);
         // No glow colour to give: nothing to swell.
         assert_eq!(held_glow(1.0, 3.0, 0.0), 0.0);
     }

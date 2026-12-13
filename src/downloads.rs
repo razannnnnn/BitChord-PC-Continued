@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Track;
-use crate::stream::Shared;
+use crate::stream::{Format, Shared};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -131,7 +131,7 @@ pub fn list() -> Vec<Track> {
             e.song.clone().map(|t| (modified, t))
         })
         .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
     out.into_iter().map(|(_, t)| t).collect()
 }
 
@@ -141,12 +141,18 @@ pub fn song_for(video_id: &str) -> Option<Track> {
     st.index.values().find(|e| e.stands_for.as_deref() == Some(video_id) && e.path.is_file()).and_then(|e| e.song.clone())
 }
 
+/// Detect the container format of a saved download from its magic bytes.
+fn container_format(data: &[u8]) -> Format {
+    if data.get(4..8) == Some(b"ftyp") { Format::Aac } else { Format::Opus }
+}
+
 /// A downloaded song's audio, as a complete stream buffer for playback.
 pub fn open(video_id: &str) -> Option<Arc<Shared>> {
     let entry = STATE.read().unwrap().index.get(video_id).cloned()?;
     let data = std::fs::read(&entry.path).ok()?;
+    let format = container_format(&data);
     log::info!("{video_id}: playing the downloaded file");
-    Some(Shared::from_bytes(data, entry.duration_ms, entry.loudness_db))
+    Some(Shared::from_bytes_with_format(data, entry.duration_ms, entry.loudness_db, format, None))
 }
 
 /// Write a downloaded song into the folder and remember it. Returns the file.
@@ -276,5 +282,11 @@ mod tests {
         let loaded: HashMap<String, Entry> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(loaded.get("vid1").map(|e| e.duration_ms), Some(1234));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_format_detects_m4a_and_webm() {
+        assert_eq!(container_format(b"\x00\x00\x00\x18ftypM4A "), Format::Aac);
+        assert_eq!(container_format(b"\x1a\x45\xdf\xa3webm"), Format::Opus);
     }
 }

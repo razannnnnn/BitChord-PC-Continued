@@ -12,8 +12,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const API: &str = "https://lyrics.api.dacubeking.com/";
@@ -21,11 +23,11 @@ const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
 const LRCRED_API: &str = "https://lrc.red/";
 
 /// lrc.red's free API asks callers to identify themselves with a link.
-const LRCRED_UA: &str = concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/jackychan4891/BitChord-PC-Continued)");
+const LRCRED_UA: &str = concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/razannnnnn/BitChord-PC-Continued)");
 
 /// One source of lyrics, in the extension's default priority order (its
 /// `PROVIDER_CONFIGS`, without the two YouTube sources).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Provider {
     BLyricsRich,
     UnisonRich,
@@ -130,7 +132,7 @@ impl Provider {
 }
 
 /// How a set of lines is timed, decided from the lines themselves (`deriveSyncType`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum Sync {
     None,
     Line,
@@ -138,7 +140,7 @@ pub enum Sync {
 }
 
 /// A timed piece of a line: a syllable, a word or several words.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub start: i32,
     pub dur: i32,
@@ -147,7 +149,7 @@ pub struct Part {
     pub bg: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Line {
     pub start: i32,
     pub dur: i32,
@@ -171,7 +173,7 @@ impl Line {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     pub sync: Sync,
@@ -203,7 +205,7 @@ fn derive_sync(lines: &[Line]) -> Sync {
 }
 
 /// Every source that had lyrics for a song, in default priority order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LyricsSet {
     pub sources: Vec<Lyrics>,
 }
@@ -219,6 +221,7 @@ impl LyricsSet {
 pub struct Client {
     http: reqwest::Client,
     jwt_file: PathBuf,
+    cache_dir: PathBuf,
     webview_profile: PathBuf,
     jwt: tokio::sync::Mutex<Option<String>>,
     /// When the Turnstile challenge last failed; it isn't retried for a while, so
@@ -226,10 +229,76 @@ pub struct Client {
     challenge_failed: std::sync::Mutex<Option<std::time::Instant>>,
     /// The last few songs' lyrics, for replays and going back.
     recent: std::sync::Mutex<std::collections::VecDeque<(String, LyricsSet)>>,
+    /// Monotonic fetch counter used to debounce rapid track skips before hitting the network.
+    fetch_seq: AtomicU64,
 }
 
 const CHALLENGE_RETRY: Duration = Duration::from_secs(15 * 60);
 const RECENT: usize = 8;
+/// Debounce window so rapidly skipping tracks doesn't flood lyrics providers.
+const SKIP_DEBOUNCE: Duration = Duration::from_millis(450);
+/// Disk cache TTLs: 28 days for found lyrics, 3 days for confirmed "no lyrics".
+const CACHE_TTL_SECS: u64 = 28 * 24 * 3600;
+const CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
+const MAX_CACHE_FILES: usize = 500;
+
+#[derive(Serialize, Deserialize)]
+struct DiskEntry {
+    saved_at: u64,
+    set: LyricsSet,
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn cache_path(dir: &Path, video_id: &str) -> Option<PathBuf> {
+    let safe: String = video_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (!safe.is_empty()).then(|| dir.join(format!("{safe}.json")))
+}
+
+fn load_cached(dir: &Path, video_id: &str, now: u64) -> Option<LyricsSet> {
+    let path = cache_path(dir, video_id)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let entry: DiskEntry = serde_json::from_slice(&bytes).ok()?;
+    let ttl = if entry.set.sources.is_empty() { CACHE_TTL_NONE_SECS } else { CACHE_TTL_SECS };
+    if now.saturating_sub(entry.saved_at) <= ttl {
+        Some(entry.set)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+fn store_cached(dir: &Path, video_id: &str, set: &LyricsSet, now: u64) {
+    let Some(path) = cache_path(dir, video_id) else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec(&DiskEntry { saved_at: now, set: set.clone() }) else { return };
+    let tmp = path.with_extension("json.part");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    // Keep disk cache bounded by evicting oldest entries once over MAX_CACHE_FILES.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut files: Vec<(SystemTime, PathBuf)> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .map(|p| {
+                let m = std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                (m, p)
+            })
+            .collect();
+        if files.len() > MAX_CACHE_FILES {
+            files.sort_by_key(|(m, _)| *m);
+            for (_, p) in files.iter().take(files.len() - MAX_CACHE_FILES) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
 
 pub struct Query<'a> {
     pub video_id: &'a str,
@@ -246,19 +315,46 @@ impl Client {
         Self {
             http,
             jwt_file,
+            cache_dir: data_dir.join("lyrics_cache"),
             webview_profile: data_dir.join("webview-lyrics"),
             jwt: tokio::sync::Mutex::new(cached),
             challenge_failed: Default::default(),
             recent: Default::default(),
+            fetch_seq: AtomicU64::new(0),
         }
+    }
+
+    fn remember(&self, video_id: &str, set: &LyricsSet) {
+        let mut recent = self.recent.lock().unwrap();
+        if recent.len() == RECENT {
+            recent.pop_front();
+        }
+        recent.push_back((video_id.to_owned(), set.clone()));
     }
 
     /// Every source's lyrics for a song: the Better Lyrics stream, Unison and lrc.red, together.
     pub async fn fetch(&self, q: &Query<'_>) -> anyhow::Result<LyricsSet> {
+        let seq = self.fetch_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some((_, l)) = self.recent.lock().unwrap().iter().find(|(id, _)| id == q.video_id) {
             return Ok(l.clone());
         }
+        let (dir, id) = (self.cache_dir.clone(), q.video_id.to_owned());
+        let disk_hit = tokio::task::spawn_blocking(move || load_cached(&dir, &id, unix_secs())).await.ok().flatten();
+        if let Some(set) = disk_hit {
+            log::debug!("lyrics cache: disk hit for {} ({} sources)", q.video_id, set.sources.len());
+            if !set.sources.is_empty() {
+                self.remember(q.video_id, &set);
+            }
+            return Ok(set);
+        }
+        // Debounce rapid skips before sending network requests to 3 lyrics providers.
+        tokio::time::sleep(SKIP_DEBOUNCE).await;
+        if self.fetch_seq.load(Ordering::SeqCst) != seq {
+            log::debug!("lyrics: debounced superseded fetch for {}", q.video_id);
+            return Ok(LyricsSet::default());
+        }
         let (stream, unison, lrcred) = tokio::join!(self.fetch_stream(q), self.fetch_unison(q), self.fetch_lrcred(q));
+        let all_ok = stream.is_ok() && unison.is_ok() && lrcred.is_ok();
         let mut sources = Vec::new();
         match stream {
             Ok(s) => sources.extend(s),
@@ -272,16 +368,17 @@ impl Client {
             Ok(s) => sources.extend(s),
             Err(e) => log::info!("lrc.red: {e:#}"),
         }
-        if sources.is_empty() {
-            return Ok(LyricsSet::default());
-        }
         sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
         let set = LyricsSet { sources };
-        let mut recent = self.recent.lock().unwrap();
-        if recent.len() == RECENT {
-            recent.pop_front();
+        // Persist complete results (or found lyrics) to disk; never cache partial empty failures.
+        let cacheable = !set.sources.is_empty() || (all_ok && q.duration.is_some_and(|d| d > 0));
+        if cacheable {
+            let (dir, id, keep) = (self.cache_dir.clone(), q.video_id.to_owned(), set.clone());
+            tokio::task::spawn_blocking(move || store_cached(&dir, &id, &keep, unix_secs()));
         }
-        recent.push_back((q.video_id.to_owned(), set.clone()));
+        if !set.sources.is_empty() {
+            self.remember(q.video_id, &set);
+        }
         Ok(set)
     }
 
@@ -1546,5 +1643,32 @@ mod tests {
         assert_eq!(bl.sync, Sync::Word);
         assert!(bl.lines.iter().any(|l| l.timed_roman.len() > 3));
         assert_eq!(bl.songwriters, vec!["野田洋次郎"]);
+    }
+
+    #[test]
+    fn disk_cache_round_trip_and_ttl() {
+        let dir = std::env::temp_dir().join(format!("bitchord-lyrics-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sample = LyricsSet {
+            sources: vec![Lyrics::new(Provider::LrclibPlain, vec![Line { text: "hello".into(), ..Default::default() }], None, vec![]).unwrap()],
+        };
+        let now = 1_800_000_000u64;
+        store_cached(&dir, "vid_ok-1", &sample, now);
+        let loaded = load_cached(&dir, "vid_ok-1", now + CACHE_TTL_SECS - 10).unwrap();
+        assert_eq!(loaded.sources.len(), 1);
+        assert_eq!(loaded.sources[0].lines[0].text, "hello");
+        // Expired past 28 days is evicted and returns None.
+        assert!(load_cached(&dir, "vid_ok-1", now + CACHE_TTL_SECS + 1).is_none());
+
+        // Empty result uses the shorter 3-day TTL.
+        store_cached(&dir, "vid_none", &LyricsSet::default(), now);
+        assert!(load_cached(&dir, "vid_none", now + CACHE_TTL_NONE_SECS - 10).is_some());
+        assert!(load_cached(&dir, "vid_none", now + CACHE_TTL_NONE_SECS + 1).is_none());
+
+        // Unsafe characters are stripped from video_id.
+        assert_eq!(cache_path(&dir, "../../../etc"), Some(dir.join("etc.json")));
+        assert_eq!(cache_path(&dir, "..."), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -147,6 +147,11 @@ fn clamp_size(p: Place, lyrics: bool) -> Place {
     Place { w: p.w.clamp(MIN_W, MAX_W), h: height(lyrics), ..p }
 }
 
+/// Keep a window edge `p` of length `size` inside `[a, b]` without pushing it off-screen.
+fn clamp_axis(p: f32, size: f32, a: f32, b: f32) -> f32 {
+    p.clamp(a, (b - size).max(a))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     /// Waiting for a maximized full window to come down, so its normal place is known.
@@ -575,11 +580,10 @@ impl Mini {
         let band = LYR_H * here.scale * here.zoom;
         let mut target = clamp_size(Place { y: here.y + if on { -band } else { band }, ..here }, on);
         if let Some(area) = (self.screens.work_area)() {
-            // Taller or shorter than before: keep its grip on the monitor.
+            // Taller or shorter than before: keep the window inside the monitor work area.
             let outer = (target.size() + frame) * target.scale * target.zoom;
-            let keep = |p: f32, size: f32, a: f32, b: f32| p.clamp(a.max(b - size), b.max(a));
-            target.x = keep(target.x, outer.x, area.min.x, area.max.x);
-            target.y = keep(target.y, outer.y, area.min.y, area.max.y);
+            target.x = clamp_axis(target.x, outer.x, area.min.x, area.max.x);
+            target.y = clamp_axis(target.y, outer.y, area.min.y, area.max.y);
         }
         self.place = Some(target);
         self.limits(ctx, true);
@@ -921,7 +925,7 @@ fn timed(app: &mut App, id: &str, set: &crate::lyrics::LyricsSet, now: f64) -> O
     let pos = app.lyric_clock.tick(pos, playing, now);
     let t = 1000.0 * (pos - app.lyric_prefs.offset(id, p, rich));
     // A gap keeps the line before it on screen rather than blanking the band.
-    let (index, l) = lyrics.lines.iter().enumerate().filter(|(_, l)| !l.instrumental && !l.text.trim().is_empty() && l.start as f64 <= t).next_back()?;
+    let (index, l) = lyrics.lines.iter().enumerate().rfind(|(_, l)| !l.instrumental && !l.text.trim().is_empty() && l.start as f64 <= t)?;
     Some((index, shot(l, rich), t))
 }
 
@@ -1014,6 +1018,7 @@ fn lyric_band(app: &mut App, ui: &mut Ui, band: Rect, now: f64) {
 /// One line of the band at `dy` below its place, faded to `a`: the whole line dim and, up to
 /// character `lit_to`, the same line lit. A row's worth of clip each, so a wrapped line
 /// lights the rows the singing has left behind whole.
+#[allow(clippy::too_many_arguments)]
 fn draw_shot(ui: &Ui, band: Rect, sh: &Shot, style: &crate::preset::LyricStyle, size: f32, lit: Color32, lit_to: Option<f32>, dy: f32, a: f32) {
     if a <= 0.01 {
         return;
@@ -1237,5 +1242,14 @@ mod tests {
             assert_eq!(sh.words, vec![(0, 5, 1000.0, 0.0)]);
             assert_eq!((sung_chars(&sh, 999.0), sung_chars(&sh, 1000.0)), (0.0, 5.0));
         }
+    }
+
+    #[test]
+    fn clamp_axis_keeps_window_in_monitor_bounds() {
+        assert_eq!(clamp_axis(300.0, 224.0, 0.0, 1040.0), 300.0);
+        assert_eq!(clamp_axis(-40.0, 224.0, 0.0, 1040.0), 0.0);
+        assert_eq!(clamp_axis(950.0, 224.0, 0.0, 1040.0), 816.0);
+        // Window larger than work area pins to the leading edge rather than panicking.
+        assert_eq!(clamp_axis(100.0, 1200.0, 50.0, 900.0), 50.0);
     }
 }

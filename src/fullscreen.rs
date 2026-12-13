@@ -66,6 +66,30 @@ pub fn set_topmost(on: bool) -> bool {
     false
 }
 
+/// Prevent the display from sleeping while active (e.g. Now Playing / fullscreen).
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_keep_awake(on: bool) {
+    #[cfg(windows)]
+    imp::keep_awake(on);
+}
+
+/// Whether BitChord is registered to launch automatically when the user signs in to Windows.
+pub fn autostart_enabled() -> bool {
+    #[cfg(windows)]
+    return imp::autostart_enabled();
+    #[cfg(not(windows))]
+    false
+}
+
+/// Register or unregister per-user autostart on Windows (`HKCU\...\Run`).
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_autostart(on: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    return imp::set_autostart(on);
+    #[cfg(not(windows))]
+    anyhow::bail!("autostart is only supported on Windows")
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::{Mutex, OnceLock};
@@ -205,5 +229,76 @@ mod imp {
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
         true
+    }
+
+    pub fn keep_awake(on: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static AWAKE: AtomicBool = AtomicBool::new(false);
+        if AWAKE.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+        // SAFETY: thread-local Win32 power state hint.
+        unsafe {
+            SetThreadExecutionState(flags);
+        }
+    }
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "BitChord";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn autostart_enabled() -> bool {
+        use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+        use windows::core::PCWSTR;
+        let subkey = wide(RUN_KEY);
+        let name = wide(RUN_VALUE);
+        let mut hkey = HKEY::default();
+        // SAFETY: null-terminated UTF-16 registry path on HKCU.
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_err() {
+            return false;
+        }
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        let ok = unsafe { RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, Some(&mut ty), None, Some(&mut len)) }.is_ok() && len > 2;
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        ok
+    }
+
+    pub fn set_autostart(on: bool) -> anyhow::Result<()> {
+        use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
+        use windows::core::PCWSTR;
+        let subkey = wide(RUN_KEY);
+        let name = wide(RUN_VALUE);
+        let mut hkey = HKEY::default();
+        // SAFETY: opening user's Run key with write access.
+        let res = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_SET_VALUE, &mut hkey) };
+        anyhow::ensure!(res.is_ok(), "couldn't open Windows Run key");
+        let out = if on {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\"", exe.display());
+            let data = wide(&cmd);
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+            let r = unsafe { RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes)) };
+            if r.is_ok() { Ok(()) } else { Err(anyhow::anyhow!("couldn't write autostart entry")) }
+        } else {
+            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(name.as_ptr())) };
+            Ok(())
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        out
     }
 }

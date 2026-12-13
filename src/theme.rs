@@ -866,10 +866,10 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str) {
                             HEAVIER.iter().find(|(base, _)| *base == p_str).map(|(_, v)| v[w - 1])
                         })
                         .flatten();
-                    if let Some((p, i)) = heavy {
-                        if let Some(bytes) = map(p) {
-                            return Some((format!("sys:{p}#{i}"), Face { bytes, index: i, wght: None }));
-                        }
+                    if let Some((p, i)) = heavy
+                        && let Some(bytes) = map(p)
+                    {
+                        return Some((format!("sys:{p}#{i}"), Face { bytes, index: i, wght: None }));
                     }
                     let bytes = map(path)?;
                     let target: f32 = target_weights[w];

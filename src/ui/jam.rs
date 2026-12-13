@@ -201,7 +201,7 @@ pub fn dev_hooks(app: &mut App) {
         app.jam_open = true;
     } else if let Some(code) = super::dev_var("YTM_JAM_JOIN") {
         app.go(Page::Settings);
-        join(app, &code);
+        join(app, code);
         app.jam_open = true;
     }
 }

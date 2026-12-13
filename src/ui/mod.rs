@@ -60,6 +60,7 @@ pub enum Page {
     New,
     Library(LibTab),
     Search(String),
+    MoodGenre { title: String, browse_id: String, params: Option<String> },
     Downloads,
     Album(String),
     Playlist(String),
@@ -260,6 +261,81 @@ impl Drop for MotionView {
     }
 }
 
+/// Drill-down category currently open inside Settings (`None` = grouped hub).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsCat {
+    Account,
+    HiRes,
+    Downloads,
+    Playback,
+    Lyrics,
+    Appearance,
+    Window,
+    Network,
+    Shortcuts,
+    About,
+}
+
+/// Active filter tab on the Search page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SearchFilter {
+    #[default]
+    All,
+    Songs,
+    Albums,
+    Artists,
+    Playlists,
+    Videos,
+}
+
+/// Sleep timer mode (session-only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SleepTimer {
+    #[default]
+    Off,
+    EndOfTrack,
+    At(std::time::Instant),
+}
+
+/// Async result of Settings › About › Export / Import settings file dialogs.
+enum SettingsIoResult {
+    Exported(Result<std::path::PathBuf, String>),
+    Imported(Result<SettingsSnapshot, String>),
+}
+
+/// JSON-serializable snapshot of user preferences for Settings export/import.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct SettingsSnapshot {
+    autoplay: bool,
+    normalize: bool,
+    log_volume: bool,
+    play_songs: bool,
+    crossfade: bool,
+    automix: bool,
+    crossfade_secs: u32,
+    sponsorblock: bool,
+    hires_sources: Vec<String>,
+    prefer_atmos: bool,
+    disable_direct_stream: bool,
+    show_roman: bool,
+    show_trans: bool,
+    appearance: String,
+    theme: String,
+    anim_bg: bool,
+    reactive_bg: bool,
+    animated_artwork: bool,
+    show_nerd_stats: bool,
+    close_to_tray: bool,
+    sidebar_collapsed: bool,
+    auto_update: bool,
+    resume_on_start: bool,
+    keep_awake: bool,
+    playback_speed: f32,
+    eq_enabled: bool,
+    eq_preset: String,
+    eq_bands: [f32; crate::audio::EQ_BANDS],
+}
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -324,6 +400,9 @@ pub struct App {
     home: Option<HomeState>,
     home_loading: bool,
     explore: Option<Explore>,
+    mood_genres: Option<Vec<crate::model::MoodGenreSection>>,
+    mood_genres_loading: bool,
+    mood_genre_shelves: Option<(String, Option<String>, Vec<Shelf>)>,
     search: Option<SearchResults>,
     /// Albums and playlists opened lately, so going back to one shows it at once (and
     /// refreshes it quietly), and their loads under way.
@@ -394,6 +473,7 @@ pub struct App {
     signature_api: String,
     /// Signatures already uploaded, by name key (`artist_signature::key`).
     signature_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    signature_order: std::collections::VecDeque<String>,
     /// Signatures fetched but not yet uploaded, keyed the same way.
     signature_images: std::collections::HashMap<String, (usize, usize, Vec<u8>)>,
     /// Names the service had nothing for, and when: asked again after a minute.
@@ -502,6 +582,8 @@ pub struct App {
 
     // updates
     updater: Option<crate::update::Updater>,
+    /// Check GitHub automatically on startup and every 6 hours.
+    auto_update: bool,
     /// When the last automatic update check ran (app time, s).
     update_checked: Option<f64>,
     update_announced: bool,
@@ -528,6 +610,24 @@ pub struct App {
     // window
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
+    /// Automatically launch BitChord when signing in to Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    autostart: bool,
+    /// Keep the display awake while playing in Now Playing or fullscreen.
+    keep_awake: bool,
+    /// Resume last session's song automatically when the app opens.
+    resume_on_start: bool,
+    /// Playback speed multiplier (`0.5..=2.0`).
+    playback_speed: f32,
+    /// 10-band graphic equalizer settings.
+    eq_enabled: bool,
+    eq_preset: String,
+    eq_bands: [f32; crate::audio::EQ_BANDS],
+    /// Sleep timer state and whether fade-out attenuation is currently applied.
+    sleep_timer: SleepTimer,
+    sleep_fading: bool,
+    /// Pending result of an async Export/Import settings file picker.
+    settings_io: Arc<std::sync::Mutex<Option<SettingsIoResult>>>,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
@@ -569,6 +669,10 @@ pub struct App {
     jam_open: bool,
     /// Settings › Account › Sign in to Spotify is open as its own subpage.
     spotify_open: bool,
+    /// Active drill-down category in Settings (`None` shows the grouped hub).
+    pub(super) settings_cat: Option<SettingsCat>,
+    /// Active filter tab on the Search page.
+    pub(super) search_filter: SearchFilter,
     actions: Vec<Action>,
     dialog: Option<Dialog>,
     share_pending: Option<String>,
@@ -636,7 +740,7 @@ impl App {
             let b = backend.clone();
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
-        let discord_prefs = crate::discord::Prefs::load(&get);
+        let discord_prefs = crate::discord::Prefs::load(get);
         let discord = discord_enabled.then(crate::discord::Discord::spawn).flatten();
         if let Some(d) = &discord {
             d.set_prefs(discord_prefs.clone());
@@ -681,6 +785,9 @@ impl App {
             home: None,
             home_loading: true,
             explore: None,
+            mood_genres: None,
+            mood_genres_loading: false,
+            mood_genre_shelves: None,
             search: None,
             lists: Lists::default(),
             artist: None,
@@ -716,7 +823,20 @@ impl App {
             output_device: get("output_device").filter(|d| !d.is_empty()).map(|id| (id, get("output_device_name").unwrap_or_default())),
             output_devices: Vec::new(),
             updater: None,
+            auto_update: get("auto_update").is_none_or(|v| v == "1"),
             close_to_tray: get("close_to_tray").is_some_and(|v| v == "1"),
+            autostart: crate::fullscreen::autostart_enabled(),
+            keep_awake: get("keep_awake").is_none_or(|v| v == "1"),
+            resume_on_start: get("resume_on_start").is_some_and(|v| v == "1"),
+            playback_speed: get("playback_speed").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.5, 2.0),
+            eq_enabled: get("eq_enabled").is_some_and(|v| v == "1"),
+            eq_preset: get("eq_preset").filter(|s| !s.is_empty()).unwrap_or_else(|| "Flat".to_owned()),
+            eq_bands: get("eq_bands")
+                .and_then(|s| serde_json::from_str::<[f32; crate::audio::EQ_BANDS]>(&s).ok())
+                .unwrap_or([0.0; crate::audio::EQ_BANDS]),
+            sleep_timer: SleepTimer::Off,
+            sleep_fading: false,
+            settings_io: Default::default(),
             wgpu_renderer,
             app_icon,
             tray: None,
@@ -738,6 +858,8 @@ impl App {
             jam_device: String::new(),
             jam_open: false,
             spotify_open: false,
+            settings_cat: None,
+            search_filter: SearchFilter::All,
             update_checked: None,
             update_announced: false,
             notes_dialog: None,
@@ -769,6 +891,7 @@ impl App {
             apple_waiting: Default::default(),
             signature_api: get("signature_api").unwrap_or_default(),
             signature_tex: Default::default(),
+            signature_order: Default::default(),
             signature_images: Default::default(),
             signature_missed: Default::default(),
             signature_waiting: Default::default(),
@@ -837,6 +960,8 @@ impl App {
             share_pending: None,
             smoke: None,
         };
+        app.audio.set_speed(app.playback_speed);
+        app.audio.set_eq(app.eq_enabled, app.eq_bands);
         app.request_liked(false);
         app.transfer.ensure_account(&app.backend);
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
@@ -844,6 +969,12 @@ impl App {
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
+            if app.resume_on_start
+                && std::env::var_os("YTM_BACKGROUND").is_none()
+                && let Some(pos) = app.resume_at.take()
+            {
+                app.play_current_at(pos, false);
+            }
         }
         let smoke = std::env::var("YTM_SMOKE").ok().filter(|q| !q.is_empty());
         if let Some(ids) = smoke.as_deref().and_then(|q| q.strip_prefix("id:")) {
@@ -958,6 +1089,7 @@ impl App {
         // Any section opened inside Settings is left behind with the page.
         self.jam_open = false;
         self.spotify_open = false;
+        self.settings_cat = None;
         // The search box holds the query of the search page you're on, and is empty elsewhere.
         self.search_synced = match &self.page {
             Page::Search(q) => q.clone(),
@@ -969,6 +1101,7 @@ impl App {
         // Choosing a transfer match lasts while searching; any other page ends it.
         if !matches!(self.page, Page::Search(_)) {
             self.xfer.picking = None;
+            self.search_filter = SearchFilter::All;
         }
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);
@@ -979,8 +1112,13 @@ impl App {
                 Some(Req::Home(None))
             }
             Page::New => Some(Req::Explore(self.preferred_artist_ids())),
-            // The empty search is the page's landing state: nothing to ask for.
+            // Empty search loads YouTube Music's Moods & Genres grid (with async banner photos).
+            Page::Search(q) if q.trim().is_empty() && self.mood_genres.is_none() && !self.mood_genres_loading => {
+                self.mood_genres_loading = true;
+                Some(Req::MoodsAndGenres)
+            }
             Page::Search(q) if !q.trim().is_empty() && self.search.as_ref().is_none_or(|s| &s.query != q) => Some(Req::Search(q.clone())),
+            Page::MoodGenre { browse_id, params, .. } => Some(Req::MoodGenreShelves { browse_id: browse_id.clone(), params: params.clone() }),
             Page::Album(id) | Page::Playlist(id) => {
                 self.visit_list(id, matches!(self.page, Page::Album(_)));
                 None
@@ -1001,6 +1139,8 @@ impl App {
         let cached = match &self.page {
             Page::Home => self.home.is_some(),
             Page::New => self.explore.is_some(),
+            Page::Search(q) if q.trim().is_empty() => true,
+            Page::MoodGenre { browse_id, params, .. } => self.mood_genre_shelves.as_ref().is_some_and(|(b, p, _)| b == browse_id && p == params),
             Page::Album(id) | Page::Playlist(id) => self.opened(id).is_some(),
             Page::Artist(id) => self.artist.as_ref().is_some_and(|a| &a.id == id),
             Page::Library(LibTab::History) => self.history.is_some(),
@@ -1089,10 +1229,13 @@ impl App {
         if let Some((w, h, rgba)) = self.signature_images.remove(&key) {
             let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
             let tex = ctx.load_texture("artist-signature", image, egui::TextureOptions::LINEAR);
-            // A few artists' marks at most: the header never shows two at once.
-            if self.signature_tex.len() >= 8 {
-                self.signature_tex.clear();
+            // Keep a bounded LRU-like window of 8 artist signatures without wiping all cached entries.
+            if self.signature_tex.len() >= 8
+                && let Some(oldest) = self.signature_order.pop_front()
+            {
+                self.signature_tex.remove(&oldest);
             }
+            self.signature_order.push_back(key.clone());
             self.signature_tex.insert(key, tex.clone());
             return Some(tex);
         }
@@ -1109,6 +1252,7 @@ impl App {
     /// evidence.
     pub(super) fn signature_reset(&mut self) {
         self.signature_tex.clear();
+        self.signature_order.clear();
         self.signature_images.clear();
         self.signature_missed.clear();
         self.signature_waiting.clear();
@@ -1116,6 +1260,188 @@ impl App {
 
     /// What a pasted hi-res link actually serves, asked once and then remembered. `None`
     /// while the test runs. The link is the key, so a retyped link is tested afresh.
+    /// Drive the sleep timer countdown, fading volume smoothly over the final 10 seconds.
+    fn tick_sleep_timer(&mut self, ctx: &egui::Context) {
+        let SleepTimer::At(deadline) = self.sleep_timer else {
+            if self.sleep_fading {
+                self.sleep_fading = false;
+                self.audio.set_sleep_fade(1.0);
+            }
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            self.sleep_timer = SleepTimer::Off;
+            if self.playing() {
+                self.audio.send(crate::audio::AudioCmd::Pause);
+            }
+            self.sleep_fading = false;
+            self.audio.set_sleep_fade(1.0);
+            self.toast("Sleep timer paused playback");
+            return;
+        }
+        let left = deadline.saturating_duration_since(now).as_secs_f32();
+        if left <= 10.0 {
+            self.sleep_fading = true;
+            self.audio.set_sleep_fade((left / 10.0).clamp(0.0, 1.0));
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            if self.sleep_fading {
+                self.sleep_fading = false;
+                self.audio.set_sleep_fade(1.0);
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    pub(super) fn set_sleep_timer(&mut self, timer: SleepTimer) {
+        self.sleep_timer = timer;
+        if self.sleep_fading {
+            self.sleep_fading = false;
+            self.audio.set_sleep_fade(1.0);
+        }
+    }
+
+    pub(super) fn clear_caches(&mut self, ctx: &egui::Context) {
+        let dir = self.backend.data_dir();
+        let mut bytes: u64 = 0;
+        for sub in ["lyrics_cache", "images", "media-cover"] {
+            let p = dir.join(sub);
+            if p.is_dir() {
+                bytes += dir_size(&p);
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+        ctx.forget_all_images();
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        self.toast(format!("Cleared cache ({mb:.1} MB freed)"));
+    }
+
+    pub(super) fn open_data_folder(&self) {
+        let dir = self.backend.data_dir().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(windows)]
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+
+    fn settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            autoplay: self.autoplay,
+            normalize: self.normalize,
+            log_volume: self.log_volume,
+            play_songs: self.play_songs,
+            crossfade: self.crossfade,
+            automix: self.automix,
+            crossfade_secs: self.crossfade_secs,
+            sponsorblock: self.sponsorblock,
+            hires_sources: self.hires_sources.clone(),
+            prefer_atmos: self.prefer_atmos,
+            disable_direct_stream: self.disable_direct_stream,
+            show_roman: self.show_roman,
+            show_trans: self.show_trans,
+            appearance: self.appearance.key().to_owned(),
+            theme: self.theme_id.clone(),
+            anim_bg: self.anim_bg,
+            reactive_bg: self.reactive_bg,
+            animated_artwork: self.animated_artwork,
+            show_nerd_stats: self.show_nerd_stats,
+            close_to_tray: self.close_to_tray,
+            sidebar_collapsed: self.sidebar_collapsed,
+            auto_update: self.auto_update,
+            resume_on_start: self.resume_on_start,
+            keep_awake: self.keep_awake,
+            playback_speed: self.playback_speed,
+            eq_enabled: self.eq_enabled,
+            eq_preset: self.eq_preset.clone(),
+            eq_bands: self.eq_bands,
+        }
+    }
+
+    pub(super) fn export_settings(&self, ctx: &egui::Context) {
+        let snap = self.settings_snapshot();
+        let slot = self.settings_io.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let Some(path) = rfd::FileDialog::new().set_title("Export BitChord settings").set_file_name("bitchord-settings.json").add_filter("JSON", &["json"]).save_file() else {
+                return;
+            };
+            let res = serde_json::to_vec_pretty(&snap)
+                .map_err(|e| e.to_string())
+                .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+                .map(|()| path);
+            *slot.lock().unwrap() = Some(SettingsIoResult::Exported(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn import_settings(&self, ctx: &egui::Context) {
+        let slot = self.settings_io.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let Some(path) = rfd::FileDialog::new().set_title("Import BitChord settings").add_filter("JSON", &["json"]).pick_file() else {
+                return;
+            };
+            let res = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<SettingsSnapshot>(&b).map_err(|e| e.to_string()));
+            *slot.lock().unwrap() = Some(SettingsIoResult::Imported(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_settings_io(&mut self) {
+        let Some(res) = self.settings_io.lock().unwrap().take() else { return };
+        match res {
+            SettingsIoResult::Exported(Ok(p)) => self.toast(format!("Settings exported to {}", p.file_name().unwrap_or_default().to_string_lossy())),
+            SettingsIoResult::Exported(Err(e)) => self.toast(format!("Export failed: {e}")),
+            SettingsIoResult::Imported(Ok(s)) => {
+                self.autoplay = s.autoplay;
+                self.normalize = s.normalize;
+                self.audio.set_normalize(self.normalize);
+                self.log_volume = s.log_volume;
+                self.audio.set_log_volume(self.log_volume);
+                self.play_songs = s.play_songs;
+                self.crossfade = s.crossfade;
+                self.automix = s.automix;
+                self.crossfade_secs = s.crossfade_secs.clamp(1, CROSSFADE_MAX);
+                self.set_crossfade();
+                self.sponsorblock = s.sponsorblock;
+                self.hires_sources = dedupe_hires(s.hires_sources.iter().map(String::as_str));
+                self.backend.set_hires_source(&self.hires_sources.join("\n"));
+                self.prefer_atmos = s.prefer_atmos;
+                self.backend.set_prefer_atmos(self.prefer_atmos);
+                self.disable_direct_stream = s.disable_direct_stream;
+                self.backend.set_disable_direct_stream(self.disable_direct_stream);
+                self.show_roman = s.show_roman;
+                self.show_trans = s.show_trans;
+                self.appearance = theme::Appearance::from_key(&s.appearance);
+                self.theme_id = s.theme;
+                self.chrome_applied = None;
+                self.anim_bg = s.anim_bg;
+                self.reactive_bg = s.reactive_bg;
+                self.animated_artwork = s.animated_artwork;
+                self.show_nerd_stats = s.show_nerd_stats;
+                self.close_to_tray = s.close_to_tray;
+                self.sidebar_collapsed = s.sidebar_collapsed;
+                self.auto_update = s.auto_update;
+                self.resume_on_start = s.resume_on_start;
+                self.keep_awake = s.keep_awake;
+                self.playback_speed = s.playback_speed.clamp(0.5, 2.0);
+                self.audio.set_speed(self.playback_speed);
+                self.eq_enabled = s.eq_enabled;
+                self.eq_preset = s.eq_preset;
+                self.eq_bands = s.eq_bands.map(|v| v.clamp(-12.0, 12.0));
+                self.audio.set_eq(self.eq_enabled, self.eq_bands);
+                self.toast("Settings imported");
+            }
+            SettingsIoResult::Imported(Err(e)) => self.toast(format!("Import failed: {e}")),
+        }
+    }
+
     pub(super) fn hires_check(&mut self, link: &str) -> Option<&Result<String, String>> {
         if let Some(verdict) = self.hires_checks.get(link) {
             return Some(verdict);
@@ -1141,7 +1467,7 @@ impl App {
         // would restart the clip every frame: a bigger view takes over only when it
         // needs a wider decode.
         let key = url.to_owned();
-        let stale = self.apple_motion.get(&key).map_or(true, |v| v.width < max_width);
+        let stale = self.apple_motion.get(&key).is_none_or(|v| v.width < max_width);
         if stale {
             // At the cap, the least recently used view makes way for the new one.
             if self.apple_motion.len() >= MOTION_VIEWS
@@ -1279,6 +1605,9 @@ impl eframe::App for App {
         self.sync_lastfm();
         self.sync_server_queue(ctx, now);
         self.tick_updates(ctx, now);
+        self.tick_sleep_timer(ctx);
+        self.poll_settings_io();
+        crate::fullscreen::set_keep_awake(self.keep_awake && self.playing() && (self.np_open || self.fullscreen) && !self.window_hidden);
         let np = widgets::NowPlaying {
             song: self.current_id().map(str::to_owned),
             source: self.queue_source.clone(),
@@ -1299,9 +1628,9 @@ impl eframe::App for App {
         // smooth). Each egui frame re-lays-out the UI, so frame rate is the main CPU cost.
         let playing = self.playing();
         if self.window_hidden {
-            // In the tray or minimized: nothing to draw, only the player bookkeeping.
+            // In the tray or minimized: nothing to draw, only periodic player bookkeeping.
             if playing || self.buffering {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(500));
             }
         } else if self.np_open && playing && !self.mini.busy() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1333,6 +1662,7 @@ impl eframe::App for App {
         if self.chrome_applied.as_deref() != Some(look.id.as_str()) {
             if self.chrome_applied.is_none() {
                 ctx.add_texture_loader(Arc::new(crate::images::Textures::default()));
+                crate::renderer::mark_healthy(self.backend.data_dir());
             }
             theme::apply_chrome(&ctx, look);
             self.chrome_applied = Some(look.id.clone());
@@ -1550,6 +1880,15 @@ impl eframe::App for App {
             self.good_window = Some(w);
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
+        storage.set_string("auto_update", b(self.auto_update));
+        storage.set_string("keep_awake", b(self.keep_awake));
+        storage.set_string("resume_on_start", b(self.resume_on_start));
+        storage.set_string("playback_speed", format!("{:.2}", self.playback_speed));
+        storage.set_string("eq_enabled", b(self.eq_enabled));
+        storage.set_string("eq_preset", self.eq_preset.clone());
+        if let Ok(json) = serde_json::to_string(&self.eq_bands) {
+            storage.set_string("eq_bands", json);
+        }
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
         // The sidebar's playlist order, completed with any playlist that appeared since
         // it was last changed (so a drag can place them all).
@@ -1606,6 +1945,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        crate::fullscreen::set_keep_awake(false);
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
         }
@@ -1697,6 +2037,19 @@ struct PlayingAs {
     song: Track,
 }
 
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    std::fs::read_dir(path)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() { dir_size(&p) } else { std::fs::metadata(&p).map_or(0, |m| m.len()) }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
 
 /// A restored window size can exceed the monitor (e.g. saved after maximizing),
 /// leaving the player bar partly off-screen. Once at startup, maximize instead.

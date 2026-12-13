@@ -32,7 +32,11 @@ impl App {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.follows() => {}
                 AudioEvent::Finished { generation } if generation == self.generation => {
-                    if self.queue.repeat == Repeat::One {
+                    if self.sleep_timer == super::SleepTimer::EndOfTrack {
+                        self.set_sleep_timer(super::SleepTimer::Off);
+                        self.deload_motion();
+                        self.toast("Sleep timer paused at end of track");
+                    } else if self.queue.repeat == Repeat::One {
                         self.play_current();
                     } else {
                         // The sleeve was this song's: put it down rather than keep its
@@ -42,8 +46,8 @@ impl App {
                     }
                 }
                 AudioEvent::Finished { .. } => {}
-                // Crossfade into the next song; repeat-one and the end of the queue wait for the end.
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.follows() && self.queue.repeat != Repeat::One => {
+                // Crossfade into the next song; repeat-one, end-of-track sleep timer and the end of the queue wait for the end.
+                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.follows() && self.queue.repeat != Repeat::One && self.sleep_timer != super::SleepTimer::EndOfTrack => {
                     // Automix: the next song eases in under this one, which keeps the
                     // player until the blend has given the next song the louder half
                     // (see `MixFrom`).
@@ -200,6 +204,25 @@ impl App {
             }
             Resp::Explore(e) => {
                 self.explore = Some(e);
+                self.loading = false;
+            }
+            Resp::MoodsAndGenres(sections) => {
+                self.mood_genres = Some(sections);
+                self.mood_genres_loading = false;
+            }
+            Resp::MoodGenreArtwork { browse_id, params, thumb } => {
+                if let Some(sections) = &mut self.mood_genres {
+                    for sec in sections {
+                        for item in &mut sec.items {
+                            if item.browse_id == browse_id && item.params == params {
+                                item.thumb = Some(thumb.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Resp::MoodGenreShelves { browse_id, params, shelves } => {
+                self.mood_genre_shelves = Some((browse_id, params, shelves));
                 self.loading = false;
             }
             Resp::Search(r) => {

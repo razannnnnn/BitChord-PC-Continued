@@ -14,16 +14,19 @@ use tokio::runtime::Runtime;
 use crate::art::Art;
 use crate::audio::{AudioCmd, AudioHandle};
 use crate::lyrics::{self, LyricsSet};
-use crate::model::{self, Card, Target, Thumb, Track, sized};
+use crate::model::{self, Card, MoodGenreSection, Shelf, Target, Thumb, Track, sized};
 use crate::stream::{self, Shared};
 use crate::{hires, innertube, jsc, webmusic, ytdlp, ytm, ytmapi};
 
+#[allow(clippy::large_enum_variant)]
 pub enum Req {
     /// Home feed, optionally filtered by a mood chip's params.
     Home(Option<String>),
     HomeMore(String),
     MoreQuickPicks(String),
     Explore(Vec<String>),
+    MoodsAndGenres,
+    MoodGenreShelves { browse_id: String, params: Option<String> },
     Search(String),
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
     Suggest { query: String, round: u64 },
@@ -107,6 +110,8 @@ impl Req {
             Req::Home(_) | Req::HomeMore(_) => "Loading home",
             Req::MoreQuickPicks(_) => "Loading more picks",
             Req::Explore(_) => "Loading new",
+            Req::MoodsAndGenres => "Loading moods & genres",
+            Req::MoodGenreShelves { .. } => "Loading category",
             Req::Search(_) => "Search",
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
@@ -151,7 +156,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::Art { .. } | Req::AppleArtist { .. } | Req::AppleCover { .. } | Req::ArtistSignature { .. } | Req::CheckHiResSource { .. } | Req::Prefetch { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. })
+        matches!(self, Req::MoodsAndGenres | Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::Art { .. } | Req::AppleArtist { .. } | Req::AppleCover { .. } | Req::ArtistSignature { .. } | Req::CheckHiResSource { .. } | Req::Prefetch { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. })
     }
 }
 
@@ -164,9 +169,36 @@ pub struct Explore {
 pub struct SearchResults {
     pub query: String,
     pub tracks: Vec<Track>,
+    pub songs: Vec<Track>,
+    pub videos: Vec<Track>,
     pub albums: Vec<Card>,
     pub artists: Vec<Card>,
     pub playlists: Vec<Card>,
+}
+
+/// Whether a playlist card is billed as a video-only chart/compilation (which has no
+/// music tracks when opened), mirroring `BitChord-Desktop-Revived`.
+fn is_video_playlist_card(c: &Card) -> bool {
+    let has_video_word = |s: &str| {
+        s.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("video") || w.eq_ignore_ascii_case("videos"))
+    };
+    has_video_word(&c.title) || has_video_word(&c.subtitle)
+}
+
+/// Merge unified playlists (community + official) and featured playlists in relevance order,
+/// dropping duplicates, non-playlist shelf padding, and dead-end video-compilation playlists.
+fn merge_playlists(primary: Vec<Card>, secondary: Vec<Card>) -> Vec<Card> {
+    let mut out: Vec<Card> = Vec::new();
+    for c in primary.into_iter().chain(secondary) {
+        if matches!(c.target, Target::Playlist(_))
+            && !is_video_playlist_card(&c)
+            && !out.iter().any(|x| x.target == c.target)
+        {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Several relevance-ordered song lists, taken one row at a time in turn, so each keeps
@@ -177,10 +209,10 @@ fn weave(lists: Vec<Vec<Track>>) -> Vec<Track> {
     let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
     for i in 0..longest {
         for list in &lists {
-            if let Some(t) = list.get(i) {
-                if !out.iter().any(|x| x.id == t.id) {
-                    out.push(t.clone());
-                }
+            if let Some(t) = list.get(i)
+                && !out.iter().any(|x| x.id == t.id)
+            {
+                out.push(t.clone());
             }
         }
     }
@@ -269,6 +301,9 @@ pub enum Resp {
     HomeMore(ytm::HomePage),
     QuickPicksMore { seed: String, tracks: Vec<Track> },
     Explore(Explore),
+    MoodsAndGenres(Vec<MoodGenreSection>),
+    MoodGenreArtwork { browse_id: String, params: Option<String>, thumb: String },
+    MoodGenreShelves { browse_id: String, params: Option<String>, shelves: Vec<Shelf> },
     Search(SearchResults),
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion> },
     /// An album or playlist; `more`: the rest of its songs follow in `CollectionMore`.
@@ -466,6 +501,8 @@ pub async fn like_many(api: &ytmapi::Api, ids: Vec<String>, like: bool, mut prog
 /// A video id and its stream buffer.
 type StreamSlot = Arc<std::sync::Mutex<Option<(String, Arc<Shared>)>>>;
 type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
+type MoodGenreKey = (String, Option<String>);
+type MoodGenreCache = Arc<std::sync::Mutex<std::collections::HashMap<MoodGenreKey, Vec<Shelf>>>>;
 
 /// How long a play waits for a music video's song version before playing the video.
 const PLAY_SONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -509,6 +546,9 @@ pub struct Backend {
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
     songs: Arc<std::sync::Mutex<std::collections::HashMap<String, SongCell>>>,
+    /// Cached playlist shelves per mood/genre category so opening a card whose banner photo
+    /// already arrived never needs a second browse request.
+    mood_genre_cache: MoodGenreCache,
 }
 
 impl Backend {
@@ -535,7 +575,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), hires: Default::default(), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), hires: Default::default(), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), mood_genre_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -711,6 +751,11 @@ impl Backend {
                     Resp::QuickPicksMore { seed, tracks }
                 }
                 Req::Explore(preferred_artists) => self.explore(&preferred_artists, me).await?,
+                Req::MoodsAndGenres => self.mood_and_genres(me).await?,
+                Req::MoodGenreShelves { browse_id, params } => {
+                    let shelves = self.mood_genre_shelves_cached(&browse_id, params.as_deref(), me).await?;
+                    Resp::MoodGenreShelves { browse_id, params, shelves }
+                }
                 Req::Search(query) => self.search(query, me).await?,
                 Req::Suggest { query, round } => {
                     let terms = ytm::suggestions(api, &query, me).await?.into_iter().take(8).collect();
@@ -911,27 +956,95 @@ impl Backend {
         }))
     }
 
-    /// Songs, videos, podcast episodes, albums, artists and playlists for a search,
-    /// asked at once. Only the songs must arrive.
+    /// Load server-defined Moods & Genres and resolve real banner photos asynchronously
+    /// (4 concurrent lookups max, reusing the shelf cache when a card is opened).
+    async fn mood_and_genres(&self, me: bool) -> anyhow::Result<Resp> {
+        let mut sections = match ytm::mood_and_genres(&self.api, me).await {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("moods & genres failed: {e:#}");
+                return Ok(Resp::MoodsAndGenres(Vec::new()));
+            }
+        };
+        let mut missing: Vec<(String, Option<String>)> = Vec::new();
+        {
+            let cache = self.mood_genre_cache.lock().unwrap();
+            for sec in &mut sections {
+                for item in &mut sec.items {
+                    let key = (item.browse_id.clone(), item.params.clone());
+                    if let Some(shelves) = cache.get(&key) {
+                        item.thumb = ytm::first_shelf_thumb(shelves);
+                    } else if !missing.contains(&key) {
+                        missing.push(key);
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let this = self.clone();
+            self.rt.spawn(async move {
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                for (browse_id, params) in missing {
+                    let permit = match sem.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let b = this.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(shelves) = b.mood_genre_shelves_cached(&browse_id, params.as_deref(), me).await
+                            && let Some(thumb) = ytm::first_shelf_thumb(&shelves)
+                        {
+                            let _ = b.tx.send(Resp::MoodGenreArtwork { browse_id, params, thumb });
+                            (b.wake)();
+                        }
+                    });
+                }
+            });
+        }
+        Ok(Resp::MoodsAndGenres(sections))
+    }
+
+    async fn mood_genre_shelves_cached(&self, browse_id: &str, params: Option<&str>, me: bool) -> anyhow::Result<Vec<Shelf>> {
+        let key = (browse_id.to_owned(), params.map(str::to_owned));
+        if let Some(cached) = self.mood_genre_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(cached);
+        }
+        let shelves = ytm::mood_genre_shelves(&self.api, browse_id, params, me).await?;
+        if !shelves.is_empty() {
+            self.mood_genre_cache.lock().unwrap().insert(key, shelves.clone());
+        }
+        Ok(shelves)
+    }
+
+    /// Songs, videos, podcast episodes, albums, artists and playlists (unified + featured,
+    /// mirroring BitChord-Desktop-Revived) for a search, asked at once. Only the songs must arrive.
     async fn search(&self, query: String, me: bool) -> anyhow::Result<Resp> {
         let api = &*self.api;
-        let (t, v, ep, al, ar, pl) = tokio::join!(
+        let (t, v, ep, al, ar, pl, fpl) = tokio::join!(
             ytm::search_songs(api, &query, me),
             ytm::search_tracks(api, &query, ytm::Filter::Videos, me),
             ytm::search_tracks(api, &query, ytm::Filter::Episodes, me),
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
             ytm::search_cards(api, &query, ytm::Filter::Artists, me),
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
+            ytm::search_cards(api, &query, ytm::Filter::FeaturedPlaylists, me),
         );
+        let songs = t?;
+        let videos = v.unwrap_or_default();
+        let episodes = ep.unwrap_or_default();
         // Songs, videos and episodes, each already in YouTube's own relevance order,
         // woven together: a video or a podcast episode earns its place among the songs
         // instead of waiting below all of them.
-        let tracks = weave(vec![t?, v.unwrap_or_default(), ep.unwrap_or_default()]);
+        let tracks = weave(vec![songs.clone(), videos.clone(), episodes]);
+        let playlists = merge_playlists(pl.unwrap_or_default(), fpl.unwrap_or_default());
         Ok(Resp::Search(SearchResults {
             tracks,
+            songs,
+            videos,
             albums: al.unwrap_or_default(),
             artists: ar.unwrap_or_default(),
-            playlists: pl.unwrap_or_default(),
+            playlists,
             query,
         }))
     }
@@ -999,7 +1112,7 @@ impl Backend {
         let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
         // Looked up now, so the play doesn't wait for it.
         let song = self.song_version(&video_id, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
-        let meta = song.clone().or_else(|| song_of.clone()).or_else(|| track);
+        let meta = song.clone().or_else(|| song_of.clone()).or(track);
         let video_id = song.map_or(video_id, |s| s.id);
         // Let the playing song finish downloading first: it gets the whole bandwidth.
         let playing = self.current.lock().unwrap().as_ref().map(|(_, s)| s.clone());
@@ -1077,6 +1190,7 @@ impl Backend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, track: Option<&Track>, generation: u64, at: std::time::Duration, report: bool) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
@@ -1096,9 +1210,9 @@ impl Backend {
         let prefetched = self.prefetched.lock().unwrap().take();
         // A reverted song must not replay its buffered hi-res copy: it re-resolves to YouTube.
         let reverted = self.reverted.lock().unwrap().contains(&video_id);
-        let replay = self.current.lock().unwrap().take().filter(|(id, s)| !reverted && *id == video_id && s.is_complete()).map(|(_, s)| s);
+        let replay = self.current.lock().unwrap().take().filter(|(id, s)| !reverted && *id == video_id && s.error().is_none() && s.is_complete()).map(|(_, s)| s);
         let ready = match prefetched {
-            Some((id, s)) if id == video_id => Some(s),
+            Some((id, s)) if id == video_id && s.error().is_none() && (!reverted || s.info.is_none()) => Some(s),
             // Replaying the current song keeps the next one's prefetch.
             other if replay.is_some() => {
                 *self.prefetched.lock().unwrap() = other;
@@ -1137,7 +1251,11 @@ impl Backend {
                 }
             }
         };
-        // If the song's audio won't start after all, the music video plays instead.
+        // If the song's audio won't start after all: a hi-res stream falls back to YouTube
+        // (marked reverted so it won't loop on the broken addon), and a music video's song
+        // version falls back to the music video itself.
+        let is_hires = shared.info.is_some();
+        let hires_fallback = is_hires.then(|| (self.clone(), listed.to_owned(), video_id.clone(), song.clone(), meta.clone(), report));
         let fallback = song.is_some().then(|| (self.clone(), listed.to_owned(), report));
         if let Some(song) = song {
             log::info!("play {listed} as its song {video_id}");
@@ -1204,18 +1322,29 @@ impl Backend {
                     });
                 }
             }
-            Err(e) => match fallback {
-                Some((this, listed, report)) => {
+            Err(e) => {
+                if let Some((this, listed, failed_id, song, track, report)) = hires_fallback {
+                    log::warn!("{failed_id}: hi-res stream won't start ({e}); falling back to YouTube");
+                    this.reverted.lock().unwrap().insert(failed_id);
+                    shared2.cancel();
+                    {
+                        let mut cur = this.current.lock().unwrap();
+                        if cur.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, &shared2)) {
+                            *cur = None;
+                        }
+                    }
+                    this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song, track });
+                    wake();
+                } else if let Some((this, listed, report)) = fallback {
                     log::warn!("{listed}'s song won't start ({e}); playing the music video");
                     let _ = tx.send(Resp::PlayingAs { generation, listed: listed.clone(), song: None });
                     this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None, track: None });
                     wake();
-                }
-                None => {
+                } else {
                     let _ = tx.send(Resp::PlayError { generation, msg: format!("decode: {e}") });
                     wake();
                 }
-            },
+            }
         });
         Ok(())
     }
@@ -1521,6 +1650,7 @@ impl Backend {
 
     /// The listener's addons, searched together. Atmos leads when the preference is on,
     /// then hi-res/lossless; `None` when none of them has a copy (a miss, not a fault).
+    #[allow(clippy::wrong_self_convention)]
     async fn from_hires(&self, sources: &[Arc<hires::Client>], track: &Track, prefetch: bool) -> Option<ResolvedStream> {
         let atmos = self.atmos.load(Ordering::Relaxed);
         let http = self.http();
@@ -1962,5 +2092,22 @@ mod explore_tests {
         let t = |id: &str| model::Track { id: id.into(), title: id.into(), artists: vec![], album: None, duration: None, thumbs: vec![], track_nr: None, plays: None, music_video: false };
         let out = weave(vec![vec![t("s1"), t("s2"), t("s3")], vec![t("v1"), t("s2"), t("v3")]]);
         assert_eq!(out.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["s1", "v1", "s2", "s3", "v3"]);
+    }
+
+    #[test]
+    fn merged_playlists_deduplicate_and_drop_non_playlists_and_video_charts() {
+        let pl = |id: &str, title: &str, sub: &str| card(title, Target::Playlist(id.into()), None, sub);
+        let primary = vec![
+            pl("c1", "Indo Chill Mix", "Playlist • Razan"),
+            pl("v1", "Daily Top Music Videos", "Playlist • 50 videos"),
+            card("bad", Target::Album("a1".into()), None, "Album"),
+            pl("f1", "Acoustic Pop", "Playlist • YouTube Music"),
+        ];
+        let secondary = vec![
+            pl("f1", "Acoustic Pop", "Playlist • YouTube Music"),
+            pl("f2", "Late Night Vibes", "Playlist • YouTube Music"),
+        ];
+        let out = merge_playlists(primary, secondary);
+        assert_eq!(out.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Indo Chill Mix", "Acoustic Pop", "Late Night Vibes"]);
     }
 }

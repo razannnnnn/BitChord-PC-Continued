@@ -6,8 +6,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 
 ## Team
 
-- Committers and reviewers: [grapedjuice](https://github.com/grapedjuice)
-- Approvers: [grapedjuice](https://github.com/grapedjuice)
+- Committers and reviewers: [Razan](https://github.com/razannnnnn)
+- Approvers: [Razan](https://github.com/razannnnnn)
 
 ## Privacy
 

@@ -2,16 +2,33 @@
 //! bullets, **bold**, `code`, [links](…)), the dialog shown when an update is ready
 //! (or to read a version's notes), and the card shown after updating.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Margin, Stroke, Ui, vec2};
 
 use super::{App, widgets};
 use crate::theme::{self, icon};
 
+#[derive(Clone)]
 pub enum Block {
     Heading(String),
     Para(String),
     Bullet(String),
+}
+
+fn parsed_cached(md: &str) -> Arc<Vec<Block>> {
+    type CachedNotes = Option<(String, Arc<Vec<Block>>)>;
+    static CACHE: OnceLock<Mutex<CachedNotes>> = OnceLock::new();
+    let mut slot = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((prev, blocks)) = slot.as_ref()
+        && prev == md
+    {
+        return Arc::clone(blocks);
+    }
+    let blocks = Arc::new(parse(md));
+    *slot = Some((md.to_owned(), Arc::clone(&blocks)));
+    blocks
 }
 
 pub fn parse(md: &str) -> Vec<Block> {
@@ -213,7 +230,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 18, bottom: 18 }).show(ui, |ui| {
                 match &body {
-                    Some(md) => show(ui, &parse(md), 14.0),
+                    Some(md) => show(ui, &parsed_cached(md), 14.0),
                     None => {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -252,7 +269,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
 pub fn card(app: &mut App, ctx: &egui::Context) {
     let Some(version) = app.whats_new.clone() else { return };
     let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&version)) else { return };
-    let (items, more) = summary(&parse(&md));
+    let (items, more) = summary(&parsed_cached(&md));
     if items.is_empty() {
         app.whats_new = None;
         return;
@@ -336,5 +353,8 @@ mod tests {
         let (items, more) = summary(&parse(MD));
         assert_eq!(items, vec!["Uploads", "Mixes play again", "Icons are centred in their buttons"]);
         assert_eq!(more, 1);
+        let a = parsed_cached(MD);
+        let b = parsed_cached(MD);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }
